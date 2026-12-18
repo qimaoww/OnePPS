@@ -63,7 +63,7 @@ bash apk/build_apk.sh --build-type release
 仓库已内置 [.github/workflows/build-apk.yml](.github/workflows/build-apk.yml)：
 
 - 每次推送到 `main`、提 PR 或手动触发 `workflow_dispatch`，自动校验全部内置脚本语法与内核模块 SHA-256，编译并签名原生 APK 上传为 Workflow Artifact（保留 30 天）；
-- 推送 `v*` 标签（如 `v1.0.0`）或在手动触发时勾选 `publish_release`，自动创建 GitHub Release 并附带 `.apk` 与 `SHA256SUMS.txt`；
+- 推送 `v*` 标签（如 `v1.0.0`）且已配置正式签名 Secrets 时自动创建 GitHub Release（未配置 Secrets 时不会覆盖本地编译上传的正式签名 Release）；或在手动触发时勾选 `publish_release` 强制发布；
 - **配置正式 Release 签名（可选）**：在仓库 `Settings → Secrets and variables → Actions` 中添加以下 Secrets 后，CI 会自动切换为 Release 正式签名（未配置时自动以 RSA-4096 v2+v3 Debug 签名构建）：
   - `ONEPPS_KEYSTORE_BASE64`：`onepps-release.jks` 的 Base64 编码（`[Convert]::ToBase64String([IO.File]::ReadAllBytes("onepps-release.jks"))` 或 `base64 -w0 onepps-release.jks`）
   - `ONEPPS_KEY_ALIAS`：密钥别名（如 `onepps-release`）
