@@ -1,0 +1,46 @@
+# OnePPS — 一加 / OPlus 通用零刷分区 PPS 快充控制端
+
+**OnePPS** 是一款 100% 纯原生 Android 通用快充控制 APK（零 WebView、零 Gradle 依赖、零 `INTERNET` 权限），自动识别机型与已安装的 KernelSU 模块，同时支持 **KSU 模块双向联动** 与 **独立 Root 运行**，全程不刷写任何系统分区，内置四层开机防砖熔断保护。
+
+## 已内置适配机型
+
+| 机型代号 | 设备 | 覆盖版本 | 支持特性 |
+|---|---|---|---|
+| **PJX110 / corvette** | 一加 Ace 3 Pro | ColorOS 15 / 16 / 17 全部 21 个版本（GKI 6.1） | 免重启热切 `原厂 / 33W / 55W`、三档充电加速（`关闭 / 均衡加速 / 极速` 冰川电池 `4.57V` 安全包络）、`PPS 优先于 UFCS`、`关闭 UFCS`（含重启保持）、双电芯电压与压差监测、开机熔断保护 |
+| **OPD2407 / OP615AL1** | 一加平板（MT6897） | ColorOS 15 / 16 共 12 个内核 / 14 个正式版 ROM | `18–55W` 连续功率上限 + `33W / 45W / 55W` 预设、安全充电加速（`COOL_DOWN = 0` + 亮屏不降流）、`关闭 UFCS`（接口可用时）、四层开机防砖熔断 |
+| **其他一加 / OPlus 机型** | 通用监测模式 | 任意 Root 设备 | 实时充电功率 / 协议 / 温度 / 电压 / 电流 / `COOL_DOWN` 监测、通用 `UFCS_DISABLE` 开关、内核充电日志 |
+
+## 界面与自适应布局
+
+- 自动跟随系统 **浅色 / 深色** 主题；
+- **手机竖屏**（`< 700dp`）单栏卡片流，**平板横屏**（`≥ 700dp`）自动切换双栏平衡布局；
+- 控制卡片根据 `onepps_ctl.sh` 返回的机型能力（`cap_power_mode` / `cap_boost_max` / `cap_pps_first` / `cap_ufcs`）动态渲染对应控件。
+
+## 如何扩展新机型
+
+1. 在 `payload/devices/<device_id>/` 下放入该机型的 `.ko`、校验表与控制脚本；
+2. 在 `payload/onepps_ctl.sh` 的 `detect_adapter()` 中增加机型特征匹配与 `handle_<device_id>()` 分发函数；
+3. 重新运行 `.\apk\build_apk.ps1` 即可自动打包进 APK（`RootShell.java` 会自动递归同步整个 `assets/payload/`）。
+
+## 包名与签名规范
+
+- **包名（Application ID）**：`io.github.qimaoww.onepps`（GitHub 反向域名规范，版本号 `versionCode=10000` / `versionName=1.0.0`）
+- **签名规范**：
+  - **APK Signature Scheme v2 + v3**（`minSdkVersion=29`，禁用旧版 v1 以消除 Janus 风险）；
+  - **RSA 4096-bit + SHA256withRSA**（PKCS12 密钥库）；
+  - **Release 与 Debug 严格隔离**：正式签名密钥与口令**绝不硬编码入库**，通过环境变量（`ONEPPS_KEYSTORE` / `ONEPPS_KEY_ALIAS` / `ONEPPS_STORE_PASS` / `ONEPPS_KEY_PASS`）或本地 gitignored 的 `apk/signing.properties`（模板见 [apk/signing.properties.example](apk/signing.properties.example)）注入。
+
+## 编译与签名
+
+前置依赖：JDK 17/21（`javac` / `jar` / `keytool` 在 `PATH` 中）与 Android SDK（`platforms;android-34`、`build-tools;34.0.0`，设置 `ANDROID_HOME`）。
+
+```powershell
+# 1. 首次生成 RSA-4096 正式签名密钥库（交互输入密码，自动写入本地 gitignored 的 apk/signing.properties）
+.\apk\build_apk.ps1 -InitReleaseKeystore
+
+# 2. 编译并签名 Release APK（输出 dist\OnePPS-v1.0.0-release.apk）
+.\apk\build_apk.ps1 -BuildType release
+
+# 3. 本地开发 Debug 构建（输出 dist\OnePPS-v1.0.0-debug.apk）
+.\apk\build_apk.ps1 -BuildType debug
+```

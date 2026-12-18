@@ -1,0 +1,9 @@
+# OnePPS local release signing configuration (DO NOT COMMIT THIS FILE)
+# Copy this file to apk/signing.properties or pass the ONEPPS_* environment variables.
+# You can also generate a fresh RSA-4096 keystore interactively with:
+#   .\apk\build_apk.ps1 -InitReleaseKeystore
+
+keystore=C:/Users/YourName/AppData/Local/OnePPS/onepps-release.jks
+keyAlias=onepps-release
+storePass=CHANGE_ME_STRONG_PASSWORD
+keyPass=CHANGE_ME_STRONG_PASSWORD

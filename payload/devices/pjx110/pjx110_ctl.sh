@@ -1,0 +1,612 @@
+#!/system/bin/sh
+# OnePPS — PJX110 (OnePlus Ace 3 Pro / corvette) Zero-Flash PPS & UFCS Controller
+# Dual-mode:
+#   1. KSU Module Linkage: delegates to /data/adb/modules/PJX110_PPS_KSU when active
+#   2. Standalone Root: uses bundled verified pjx110_pps_runtime.ko + zeroflash_profiles.tsv
+# Always shares /data/adb/PJX110_PPS_KSU/ config & boot-guard fuse for seamless switching.
+
+DEV_DIR="${0%/*}"
+KSU_MOD_DIR="/data/adb/modules/PJX110_PPS_KSU"
+STATE_DIR="/data/adb/PJX110_PPS_KSU"
+LOG_FILE="$STATE_DIR/onepps_runtime.log"
+SERVICE_DIR="/data/adb/service.d"
+SERVICE_HOOK="$SERVICE_DIR/onepps_boot.sh"
+BOOT_LOCK="/dev/.onepps_pjx110_boot.lock"
+
+ZF_KO="$DEV_DIR/pjx110_pps_runtime.ko"
+ZF_PROFILES="$DEV_DIR/zeroflash_profiles.tsv"
+ZF_EXPECTED_KO_SHA="43e1b45a68880a3c497c654a144e4452890535948fa3a6a0aff972fdd21648b2"
+ZF_EXPECTED_PROFILES_SHA="98bb3ad6011ac47984cff00027386d9995df85f71843fb656f7b27774ed87ed0"
+
+ZF_MOD_PARAMS="/sys/module/pjx110_pps_runtime/parameters"
+ZF_DT_PPS="/sys/firmware/devicetree/base/soc/oplus,pps_charge"
+ZF_CONFIG="$STATE_DIR/zeroflash.conf"
+ZF_PENDING="$STATE_DIR/zeroflash.pending"
+ZF_FUSE="$STATE_DIR/zeroflash.fuse"
+UFCS_ROOT="/proc/oplus-votable/UFCS_DISABLE"
+UFCS_CONFIG="$STATE_DIR/ufcs.conf"
+
+kv() { printf '%s=%s\n' "$1" "$2"; }
+
+log_msg() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+ksu_module_active() {
+  [ -f "$KSU_MOD_DIR/bin/zeroflash_control.sh" ] && \
+  [ ! -f "$KSU_MOD_DIR/disable" ] && \
+  [ ! -f "$KSU_MOD_DIR/remove" ]
+}
+
+read_node() {
+  if [ -r "$1" ]; then
+    head -n 1 "$1" 2>/dev/null | tr -d '\r'
+  fi
+}
+
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" 2>/dev/null | awk '{print tolower($1)}'
+  elif command -v toybox >/dev/null 2>&1; then
+    toybox sha256sum "$1" 2>/dev/null | awk '{print tolower($1)}'
+  else
+    return 1
+  fi
+}
+
+zf_driver_path() {
+  for p in \
+    /vendor_dlkm/lib/modules/oplus_chg_v2.ko \
+    /vendor/lib/modules/oplus_chg_v2.ko \
+    /odm/lib/modules/oplus_chg_v2.ko
+  do
+    if [ -f "$p" ] && [ ! -L "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+zf_module_loaded() {
+  [ -d "$ZF_MOD_PARAMS" ] && [ -r "$ZF_MOD_PARAMS/profile" ] && [ -r "$ZF_MOD_PARAMS/status" ]
+}
+
+zf_dtbo_has_pps() {
+  [ -d "$ZF_DT_PPS" ]
+}
+
+zf_config_read() {
+  ZF_CFG_PROFILE=0
+  ZF_CFG_BOOT_APPLY=0
+  ZF_CFG_PPS_FIRST=0
+  ZF_CFG_BOOST=0
+  [ -f "$ZF_CONFIG" ] && [ ! -L "$ZF_CONFIG" ] || return 0
+  _p="$(sed -n 's/^profile=//p' "$ZF_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+  _b="$(sed -n 's/^boot_apply=//p' "$ZF_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+  _f="$(sed -n 's/^pps_first=//p' "$ZF_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+  _bs="$(sed -n 's/^boost=//p' "$ZF_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+  case "$_p" in 0|33|55) ZF_CFG_PROFILE="$_p" ;; esac
+  case "$_b" in 0|1) ZF_CFG_BOOT_APPLY="$_b" ;; esac
+  case "$_f" in 0|1) ZF_CFG_PPS_FIRST="$_f" ;; esac
+  case "$_bs" in 0|1|2) ZF_CFG_BOOST="$_bs" ;; esac
+  [ "$ZF_CFG_PROFILE" != "0" ] || ZF_CFG_BOOT_APPLY=0
+}
+
+zf_config_write() {
+  _p="$1"; _b="$2"; _f="$3"; _bs="$4"
+  mkdir -p "$STATE_DIR" || return 1
+  _tmp="$ZF_CONFIG.tmp.$$"
+  (umask 077; printf 'format=1\nprofile=%s\nboot_apply=%s\npps_first=%s\nboost=%s\n' "$_p" "$_b" "$_f" "$_bs" > "$_tmp") || { rm -f "$_tmp"; return 1; }
+  mv -f "$_tmp" "$ZF_CONFIG" || { rm -f "$_tmp"; return 1; }
+  sync
+}
+
+zf_lookup_profile() {
+  _want_sha="$1"
+  ZF_MATCH_FAMILY=""; ZF_MATCH_FIRMWARE=""; ZF_MATCH_TESTED="0"
+  ZF_P_CPA_CURR=""; ZF_P_CPA_DIS=""; ZF_P_CPA_DEF=""; ZF_P_CPA_RDY=""
+  ZF_P_CPA_SUP=""; ZF_P_CPA_XDEF=""; ZF_P_CPA_PRIO=""; ZF_P_CPA_STRIDE=""
+  ZF_P_CPA_LOCK=""; ZF_P_VC_LOCK=""; ZF_P_PPS_OSTRAT=""; ZF_P_PPS_FO=""
+  [ -n "$_want_sha" ] && [ -f "$ZF_PROFILES" ] || return 1
+  while IFS='|' read -r _sha _fam _fw _tst _kmin _curr _dis _def _rdy _sup _xdef _prio _stride _lock _vclk _ostrat _fo; do
+    case "$_sha" in ''|'#'*) continue ;; esac
+    if [ "$_sha" = "$_want_sha" ]; then
+      ZF_MATCH_FAMILY="$_fam"
+      ZF_MATCH_FIRMWARE="$_fw"
+      ZF_MATCH_TESTED="$_tst"
+      ZF_P_CPA_CURR="$_curr"; ZF_P_CPA_DIS="$_dis"; ZF_P_CPA_DEF="$_def"
+      ZF_P_CPA_RDY="$_rdy"; ZF_P_CPA_SUP="$_sup"; ZF_P_CPA_XDEF="$_xdef"
+      ZF_P_CPA_PRIO="$_prio"; ZF_P_CPA_STRIDE="$_stride"; ZF_P_CPA_LOCK="$_lock"
+      ZF_P_VC_LOCK="$_vclk"; ZF_P_PPS_OSTRAT="$_ostrat"; ZF_P_PPS_FO="$_fo"
+      return 0
+    fi
+  done < "$ZF_PROFILES"
+  return 1
+}
+
+install_service_hook() {
+  if [ -d /data/adb ]; then
+    mkdir -p "$SERVICE_DIR"
+    cat > "$SERVICE_HOOK" <<'EOF'
+#!/system/bin/sh
+# OnePPS standalone anti-brick boot hook
+if [ -f /data/adb/modules/PJX110_PPS_KSU/bin/zeroflash_control.sh ] && \
+   [ ! -f /data/adb/modules/PJX110_PPS_KSU/disable ] && \
+   [ ! -f /data/adb/modules/PJX110_PPS_KSU/remove ]; then
+  exit 0
+fi
+CTL="/data/adb/onepps/onepps_ctl.sh"
+if [ -f "$CTL" ]; then
+  /system/bin/sh "$CTL" boot_run >/dev/null 2>&1 &
+fi
+exit 0
+EOF
+    chmod 755 "$SERVICE_HOOK"
+    return 0
+  fi
+  return 1
+}
+
+remove_service_hook() {
+  rm -f "$SERVICE_HOOK" 2>/dev/null || true
+}
+
+zf_check_env() {
+  ZF_COMPAT=0; ZF_REASON=""; ZF_KERNEL="$(uname -r)"
+  ZF_KO_OK=0; ZF_PROFILES_OK=0; ZF_DRV_OK=0
+  ZF_DTBO_ACTIVE=0; ZF_LOADED=0
+  ZF_ACTIVE_PROFILE=0; ZF_ACTIVE_PPS_FIRST=0; ZF_ACTIVE_BOOST=0
+  ZF_PPS_FULL_VBAT=""; ZF_FUSED=0
+  ZF_MATCH_FIRMWARE=""; ZF_MATCH_TESTED="0"
+
+  [ -f "$ZF_FUSE" ] && ZF_FUSED=1
+  if zf_module_loaded; then
+    ZF_LOADED=1
+    ZF_ACTIVE_PROFILE="$(read_node "$ZF_MOD_PARAMS/profile")"
+    ZF_ACTIVE_PPS_FIRST="$(read_node "$ZF_MOD_PARAMS/pps_first")"
+    ZF_ACTIVE_BOOST="$(read_node "$ZF_MOD_PARAMS/active_boost")"
+    [ -z "$ZF_ACTIVE_BOOST" ] && ZF_ACTIVE_BOOST="$(read_node "$ZF_MOD_PARAMS/boost")"
+    ZF_PPS_FULL_VBAT="$(read_node "$ZF_MOD_PARAMS/pps_full_vbat_now")"
+    case "$ZF_ACTIVE_PROFILE" in 0|33|55) ;; *) ZF_ACTIVE_PROFILE=0 ;; esac
+    case "$ZF_ACTIVE_PPS_FIRST" in 0|1) ;; *) ZF_ACTIVE_PPS_FIRST=0 ;; esac
+    case "$ZF_ACTIVE_BOOST" in 0|1|2) ;; *) ZF_ACTIVE_BOOST=0 ;; esac
+  fi
+
+  if [ "$ZF_LOADED" = "0" ] && zf_dtbo_has_pps; then
+    ZF_DTBO_ACTIVE=1
+  fi
+
+  if [ -f "$ZF_KO" ] && [ ! -L "$ZF_KO" ]; then
+    [ "$(hash_file "$ZF_KO")" = "$ZF_EXPECTED_KO_SHA" ] && ZF_KO_OK=1
+  fi
+  if [ -f "$ZF_PROFILES" ] && [ ! -L "$ZF_PROFILES" ]; then
+    [ "$(hash_file "$ZF_PROFILES")" = "$ZF_EXPECTED_PROFILES_SHA" ] && ZF_PROFILES_OK=1
+  fi
+  _drv="$(zf_driver_path 2>/dev/null || true)"
+  if [ -n "$_drv" ] && [ "$ZF_PROFILES_OK" = "1" ]; then
+    _drv_sha="$(hash_file "$_drv")"
+    zf_lookup_profile "$_drv_sha" && ZF_DRV_OK=1
+  fi
+
+  if [ "$ZF_DTBO_ACTIVE" = "1" ]; then
+    ZF_REASON="当前已运行 DTBO 模式，请先恢复原厂 DTBO 并重启后再用动态模式"
+    return 0
+  fi
+  if [ "$ZF_KO_OK" != "1" ] || [ "$ZF_PROFILES_OK" != "1" ]; then
+    ZF_REASON="动态模式内核模块或适配表校验失败"
+    return 0
+  fi
+  case "$ZF_KERNEL" in
+    6.1.*-android14-11*) ;;
+    *) ZF_REASON="当前内核（$ZF_KERNEL）非 Android 14 GKI 6.1"; return 0 ;;
+  esac
+  if [ "$ZF_DRV_OK" != "1" ]; then
+    ZF_REASON="当前驱动（oplus_chg_v2.ko）未在 21 个已适配版本表中"
+    return 0
+  fi
+  ZF_COMPAT=1
+}
+
+ufcs_emit_pjx() {
+  _u_cfg_dis=0; _u_cfg_boot=0
+  if [ -f "$UFCS_CONFIG" ] && [ ! -L "$UFCS_CONFIG" ]; then
+    _d="$(sed -n 's/^disable=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _b="$(sed -n 's/^boot_apply=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+    case "$_d" in 0|1) _u_cfg_dis="$_d" ;; esac
+    case "$_b" in 0|1) _u_cfg_boot="$_b" ;; esac
+    [ "$_u_cfg_dis" = "1" ] || _u_cfg_boot=0
+  fi
+  if [ -r "$UFCS_ROOT/status" ] && [ -r "$UFCS_ROOT/force_active" ] && [ -r "$UFCS_ROOT/force_val" ]; then
+    _act="$(read_node "$UFCS_ROOT/force_active")"
+    _val="$(read_node "$UFCS_ROOT/force_val")"
+    _eff="$(sed -n 's/^UFCS_DISABLE: effective=.* type=Set_any v=\([01]\)$/\1/p' "$UFCS_ROOT/status" 2>/dev/null | head -n 1)"
+    _dis=0
+    [ "$_act" = "1" ] && [ "$_val" != "0" ] && _dis=1
+    kv cap_ufcs 1
+    kv ufcs_available 1
+    kv ufcs_disabled "$_dis"
+    kv ufcs_effective "${_eff:-0}"
+    kv ufcs_boot "$_u_cfg_boot"
+  else
+    kv cap_ufcs 0
+    kv ufcs_available 0
+    kv ufcs_disabled 0
+    kv ufcs_effective 0
+    kv ufcs_boot 0
+  fi
+}
+
+cmd_status() {
+  kv adapter pjx110
+  kv device_name "一加 Ace 3 Pro · PJX110"
+  kv cap_pps 1
+  kv cap_power_mode discrete
+  kv cap_power_min 0
+  kv cap_power_max 55
+  kv cap_power_presets "0,33,55"
+  kv cap_boost_max 2
+  kv cap_pps_first 1
+  kv cap_dual_cell 1
+  kv ko_name "pjx110_pps_runtime.ko"
+
+  _run_mode="apk_standalone"
+  _mod_active=0
+  _mod_ver=""
+  if ksu_module_active; then
+    _run_mode="ksu_linked"
+    _mod_active=1
+    if [ -r "$KSU_MOD_DIR/module.prop" ]; then
+      _mod_ver="$(sed -n 's/^version=//p' "$KSU_MOD_DIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')"
+    fi
+  fi
+  kv run_mode "$_run_mode"
+  kv mod_active "$_mod_active"
+  kv mod_version "$_mod_ver"
+
+  zf_config_read
+  zf_check_env
+
+  _eff_profile=0
+  [ "$ZF_LOADED" = "1" ] && _eff_profile="$ZF_ACTIVE_PROFILE"
+  _eff_first="$ZF_CFG_PPS_FIRST"
+  [ "$ZF_LOADED" = "1" ] && _eff_first="$ZF_ACTIVE_PPS_FIRST"
+  _eff_boost=0
+  if [ "$ZF_LOADED" = "1" ] && [ "$_eff_profile" != "0" ]; then
+    _eff_boost="$ZF_ACTIVE_BOOST"
+  fi
+  _led_ok=0
+  [ "$_eff_boost" != "0" ] && _led_ok=1
+
+  kv ko_supported "$ZF_COMPAT"
+  kv dtbo_active "$ZF_DTBO_ACTIVE"
+  kv loaded "$ZF_LOADED"
+  kv active_w "$_eff_profile"
+  kv config_w "$ZF_CFG_PROFILE"
+  kv boost "$ZF_CFG_BOOST"
+  kv active_boost "$_eff_boost"
+  kv pps_first "$_eff_first"
+  kv led_filter_ok "$_led_ok"
+  kv pps_full_vbat "${ZF_PPS_FULL_VBAT:-}"
+  kv auto_start "$ZF_CFG_BOOT_APPLY"
+  kv fuse_tripped "$ZF_FUSED"
+  if [ "$ZF_FUSED" = "1" ]; then
+    kv fuse_reason "上次开机加载未正常完成，已自动熔断"
+  else
+    kv fuse_reason ""
+  fi
+  kv matched_firmware "$ZF_MATCH_FIRMWARE"
+  kv hardware_tested "$ZF_MATCH_TESTED"
+  kv incompat_reason "$ZF_REASON"
+
+  ufcs_emit_pjx
+}
+
+apply_state() {
+  _target="$1"; _boot="$2"; _first="$3"; _boost="$4"
+  [ "$_target" = "0" ] && { _boot=0; _boost=0; }
+
+  # If KSU module is active, delegate directly to its zeroflash_control.sh for 100% sync
+  if ksu_module_active; then
+    remove_service_hook
+    _out="$(/system/bin/sh "$KSU_MOD_DIR/bin/zeroflash_control.sh" set "$_target" "$_boot" "$_first" "$_boost" 2>&1)"
+    _rc=$?
+    _res="$(printf '%s\n' "$_out" | sed -n 's/^result=//p' | head -n 1)"
+    _msg="$(printf '%s\n' "$_out" | sed -n 's/^message=//p' | head -n 1)"
+    if [ "$_rc" -ne 0 ] || [ "$_res" != "applied" ]; then
+      echo "${_msg:-动态模式切换失败，请拔掉充电线后重试}" >&2
+      return 1
+    fi
+    log_msg "KSU_SET OK: profile=${_target} boot=${_boot} pps_first=${_first} boost=${_boost}"
+    if [ "$_target" = "0" ]; then
+      echo "已热切回原厂状态"
+    else
+      case "$_boost" in
+        2) echo "已生效 ${_target}W · 极速加速" ;;
+        1) echo "已生效 ${_target}W · 均衡加速" ;;
+        *) echo "已生效 ${_target}W" ;;
+      esac
+    fi
+    return 0
+  fi
+
+  # Standalone Root path
+  zf_check_env
+  if [ "$ZF_DTBO_ACTIVE" = "1" ] || [ "$ZF_COMPAT" != "1" ]; then
+    echo "${ZF_REASON:-当前固件不适用动态模式}" >&2
+    return 1
+  fi
+
+  if [ "$ZF_LOADED" = "1" ]; then
+    if ! printf '%s\n' "$_target" > "$ZF_MOD_PARAMS/profile" 2>/dev/null; then
+      echo "当前正在快充或接口拒绝写入，请拔掉充电线再切换" >&2
+      return 2
+    fi
+    [ -w "$ZF_MOD_PARAMS/pps_first" ] && printf '%s\n' "$_first" > "$ZF_MOD_PARAMS/pps_first" 2>/dev/null || true
+    [ -w "$ZF_MOD_PARAMS/boost" ] && printf '%s\n' "$_boost" > "$ZF_MOD_PARAMS/boost" 2>/dev/null || true
+    if [ "$(read_node "$ZF_MOD_PARAMS/profile")" != "$_target" ]; then
+      echo "热切换回读校验失败，请刷新状态" >&2
+      return 1
+    fi
+  elif [ "$_target" != "0" ]; then
+    mkdir -p "$STATE_DIR" || return 1
+    (umask 077; printf 'profile=%s\nboost=%s\n' "$_target" "$_boost" > "$ZF_PENDING") || return 1
+    sync
+    if ! insmod "$ZF_KO" \
+        "activate=1" "profile=$_target" "pps_first=$_first" "boost=$_boost" \
+        "cpa_curr_off=$ZF_P_CPA_CURR" "cpa_dis_off=$ZF_P_CPA_DIS" \
+        "cpa_def_off=$ZF_P_CPA_DEF" "cpa_rdy_off=$ZF_P_CPA_RDY" \
+        "cpa_sup_off=$ZF_P_CPA_SUP" "cpa_xdef_off=$ZF_P_CPA_XDEF" \
+        "cpa_prio_off=$ZF_P_CPA_PRIO" "cpa_stride=$ZF_P_CPA_STRIDE" \
+        "cpa_lock_off=$ZF_P_CPA_LOCK" "vc_lock_off=$ZF_P_VC_LOCK" \
+        "pps_ostrat_off=$ZF_P_PPS_OSTRAT" "pps_fo_off=$ZF_P_PPS_FO" 2>&1; then
+      rm -f "$ZF_PENDING"; sync
+      log_msg "INSMOD ERR: profile=${_target} boost=${_boost}"
+      echo "内核模块加载失败（可能正在快充），请拔线后重试" >&2
+      return 1
+    fi
+    _st="$(read_node "$ZF_MOD_PARAMS/status")"
+    _pf="$(read_node "$ZF_MOD_PARAMS/profile")"
+    rm -f "$ZF_PENDING"; sync
+    if [ "$_st" != "2" ] || [ "$_pf" != "$_target" ]; then
+      echo "模块加载状态异常（status=${_st:-?}），建议重启恢复原厂" >&2
+      return 1
+    fi
+  fi
+
+  rm -f "$ZF_FUSE"
+  zf_config_write "$_target" "$_boot" "$_first" "$_boost" || { echo "保存配置失败" >&2; return 1; }
+  if [ "$_boot" = "1" ]; then
+    install_service_hook >/dev/null 2>&1 || true
+  else
+    # Keep hook only if UFCS boot_apply is enabled
+    _ub="$(sed -n 's/^boot_apply=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ "$_ub" = "1" ] || remove_service_hook
+  fi
+  log_msg "STANDALONE_SET OK: profile=${_target} boot=${_boot} pps_first=${_first} boost=${_boost}"
+  if [ "$_target" = "0" ]; then
+    echo "已热切回原厂状态"
+  else
+    case "$_boost" in
+      2) echo "已生效 ${_target}W · 极速加速" ;;
+      1) echo "已生效 ${_target}W · 均衡加速" ;;
+      *) echo "已生效 ${_target}W" ;;
+    esac
+  fi
+}
+
+cmd_apply() {
+  _w="$1"
+  case "$_w" in 0|33|55) ;; *) echo "PJX110 仅支持 0 / 33 / 55 档位" >&2; exit 2 ;; esac
+  zf_config_read
+  zf_check_env
+  _first="$ZF_CFG_PPS_FIRST"
+  [ "$ZF_LOADED" = "1" ] && _first="$ZF_ACTIVE_PPS_FIRST"
+  _boost="$ZF_CFG_BOOST"
+  [ "$ZF_LOADED" = "1" ] && [ "$ZF_ACTIVE_PROFILE" != "0" ] && _boost="$ZF_ACTIVE_BOOST"
+  _boot="$ZF_CFG_BOOT_APPLY"
+  apply_state "$_w" "$_boot" "$_first" "$_boost"
+}
+
+cmd_disable() {
+  zf_config_read
+  zf_check_env
+  _first="$ZF_CFG_PPS_FIRST"
+  [ "$ZF_LOADED" = "1" ] && _first="$ZF_ACTIVE_PPS_FIRST"
+  apply_state 0 0 "$_first" 0
+}
+
+cmd_set_boost() {
+  _lv="$1"
+  case "$_lv" in 0|1|2) ;; *) echo "充电加速档位无效：$_lv（应为 0/1/2）" >&2; exit 2 ;; esac
+  zf_config_read
+  zf_check_env
+  _cur="$ZF_CFG_PROFILE"
+  [ "$ZF_LOADED" = "1" ] && _cur="$ZF_ACTIVE_PROFILE"
+  if [ "$_cur" = "0" ]; then
+    echo "请先启用 33W 或 55W 动态模式后再调节充电加速" >&2
+    exit 2
+  fi
+  _first="$ZF_CFG_PPS_FIRST"
+  [ "$ZF_LOADED" = "1" ] && _first="$ZF_ACTIVE_PPS_FIRST"
+  apply_state "$_cur" "$ZF_CFG_BOOT_APPLY" "$_first" "$_lv"
+}
+
+cmd_set_pps_first() {
+  _v="$1"
+  case "$_v" in 0|1) ;; *) echo "参数无效：$_v" >&2; exit 2 ;; esac
+  zf_config_read
+  zf_check_env
+  _cur="$ZF_CFG_PROFILE"
+  [ "$ZF_LOADED" = "1" ] && _cur="$ZF_ACTIVE_PROFILE"
+  _boost="$ZF_CFG_BOOST"
+  [ "$ZF_LOADED" = "1" ] && [ "$_cur" != "0" ] && _boost="$ZF_ACTIVE_BOOST"
+  apply_state "$_cur" "$ZF_CFG_BOOT_APPLY" "$_v" "$_boost"
+}
+
+cmd_set_autoboot() {
+  _v="$1"
+  case "$_v" in 0|1) ;; *) echo "参数无效：$_v" >&2; exit 2 ;; esac
+  zf_config_read
+  zf_check_env
+  _cur="$ZF_CFG_PROFILE"
+  [ "$ZF_LOADED" = "1" ] && _cur="$ZF_ACTIVE_PROFILE"
+  if [ "$_v" = "1" ] && [ "$_cur" = "0" ]; then
+    echo "请先开启 33W 或 55W 档位后再启用开机自启" >&2
+    exit 2
+  fi
+  _first="$ZF_CFG_PPS_FIRST"
+  [ "$ZF_LOADED" = "1" ] && _first="$ZF_ACTIVE_PPS_FIRST"
+  _boost="$ZF_CFG_BOOST"
+  [ "$ZF_LOADED" = "1" ] && [ "$_cur" != "0" ] && _boost="$ZF_ACTIVE_BOOST"
+  apply_state "$_cur" "$_v" "$_first" "$_boost"
+}
+
+cmd_clear_fuse() {
+  if ksu_module_active; then
+    /system/bin/sh "$KSU_MOD_DIR/bin/zeroflash_control.sh" clear_fuse >/dev/null 2>&1 || true
+  fi
+  rm -f "$ZF_FUSE" "$ZF_PENDING" 2>/dev/null || true
+  sync
+  log_msg "FUSE CLEARED"
+  echo "已清除开机熔断标记"
+}
+
+cmd_set_ufcs() {
+  _dis="$1"; _boot="${2:-0}"
+  case "$_dis:$_boot" in
+    0:0|1:0|1:1) ;;
+    0:1) _boot=0 ;;
+    *) echo "UFCS 参数无效" >&2; exit 2 ;;
+  esac
+  if ksu_module_active && [ -f "$KSU_MOD_DIR/bin/ufcs_control.sh" ]; then
+    _out="$(/system/bin/sh "$KSU_MOD_DIR/bin/ufcs_control.sh" set "$_dis" "$_boot" 2>&1)"
+    _rc=$?
+    _res="$(printf '%s\n' "$_out" | sed -n 's/^result=//p' | head -n 1)"
+    _msg="$(printf '%s\n' "$_out" | sed -n 's/^message=//p' | head -n 1)"
+    if [ "$_rc" -ne 0 ] || [ "$_res" != "applied" ]; then
+      echo "${_msg:-UFCS 设置失败}" >&2
+      return 1
+    fi
+    if [ "$_dis" = "1" ]; then echo "已关闭 UFCS 协议"; else echo "已恢复系统默认 UFCS"; fi
+    return 0
+  fi
+
+  if [ ! -w "$UFCS_ROOT/force_active" ] || [ ! -w "$UFCS_ROOT/force_val" ]; then
+    echo "UFCS_DISABLE 接口不可写" >&2
+    return 1
+  fi
+  if [ "$_dis" = "1" ]; then
+    printf '0\n' > "$UFCS_ROOT/force_active" || return 1
+    printf '1\n' > "$UFCS_ROOT/force_val" || return 1
+    printf '1\n' > "$UFCS_ROOT/force_active" || return 1
+  else
+    printf '0\n' > "$UFCS_ROOT/force_active" || return 1
+  fi
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  printf 'format=1\ndisable=%s\nboot_apply=%s\n' "$_dis" "$_boot" > "$UFCS_CONFIG"
+  chmod 644 "$UFCS_CONFIG" 2>/dev/null || true
+  if [ "$_boot" = "1" ]; then
+    install_service_hook >/dev/null 2>&1 || true
+  fi
+  log_msg "UFCS SET: disable=${_dis} boot=${_boot}"
+  if [ "$_dis" = "1" ]; then echo "已关闭 UFCS 协议"; else echo "已恢复系统默认 UFCS"; fi
+}
+
+cmd_boot_run() {
+  if ksu_module_active; then
+    exit 0
+  fi
+  if ! mkdir "$BOOT_LOCK" 2>/dev/null; then
+    exit 0
+  fi
+  trap 'rmdir "$BOOT_LOCK" 2>/dev/null || true' EXIT
+
+  if [ "$(getprop persist.sys.safemode)" = "1" ] || [ "$(getprop ro.sys.safemode)" = "1" ]; then
+    log_msg "BOOT SKIP: Android safe mode"
+    exit 0
+  fi
+
+  if [ -e "$ZF_PENDING" ]; then
+    (umask 077; printf 'tripped=1\nreason=previous_boot_incomplete\n' > "$ZF_FUSE") || true
+    rm -f "$ZF_PENDING"
+    zf_config_read
+    zf_config_write "$ZF_CFG_PROFILE" 0 "$ZF_CFG_PPS_FIRST" "$ZF_CFG_BOOST" || true
+    remove_service_hook
+    sync
+    log_msg "FUSE TRIPPED: previous boot did not clear pending sentinel"
+    exit 0
+  fi
+
+  i=0
+  while [ "$i" -lt 90 ]; do
+    if [ "$(getprop sys.boot_completed)" = "1" ] && [ -r "$UFCS_ROOT/status" ]; then
+      break
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  [ "$(getprop sys.boot_completed)" = "1" ] || exit 0
+  sleep 10
+
+  # Apply saved UFCS disable if requested
+  if [ -f "$UFCS_CONFIG" ] && [ ! -L "$UFCS_CONFIG" ]; then
+    _ud="$(sed -n 's/^disable=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _ub="$(sed -n 's/^boot_apply=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+    if [ "$_ud:$_ub" = "1:1" ]; then
+      cmd_set_ufcs 1 1 >/dev/null 2>&1 || true
+    fi
+  fi
+
+  [ ! -e "$ZF_FUSE" ] || exit 0
+  zf_config_read
+  [ "$ZF_CFG_BOOT_APPLY" = "1" ] || exit 0
+  case "$ZF_CFG_PROFILE" in 33|55) ;; *) exit 0 ;; esac
+
+  zf_check_env
+  [ "$ZF_COMPAT" = "1" ] && [ "$ZF_DTBO_ACTIVE" = "0" ] && [ "$ZF_LOADED" = "0" ] || exit 0
+
+  (umask 077; printf 'profile=%s\nboost=%s\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_PENDING") || exit 0
+  sync
+  log_msg "BOOT INSMOD: profile=${ZF_CFG_PROFILE} pps_first=${ZF_CFG_PPS_FIRST} boost=${ZF_CFG_BOOST}"
+  if insmod "$ZF_KO" \
+      "activate=1" "profile=$ZF_CFG_PROFILE" "pps_first=$ZF_CFG_PPS_FIRST" "boost=$ZF_CFG_BOOST" \
+      "cpa_curr_off=$ZF_P_CPA_CURR" "cpa_dis_off=$ZF_P_CPA_DIS" \
+      "cpa_def_off=$ZF_P_CPA_DEF" "cpa_rdy_off=$ZF_P_CPA_RDY" \
+      "cpa_sup_off=$ZF_P_CPA_SUP" "cpa_xdef_off=$ZF_P_CPA_XDEF" \
+      "cpa_prio_off=$ZF_P_CPA_PRIO" "cpa_stride=$ZF_P_CPA_STRIDE" \
+      "cpa_lock_off=$ZF_P_CPA_LOCK" "vc_lock_off=$ZF_P_VC_LOCK" \
+      "pps_ostrat_off=$ZF_P_PPS_OSTRAT" "pps_fo_off=$ZF_P_PPS_FO" >> "$LOG_FILE" 2>&1; then
+    sleep 15
+    rm -f "$ZF_PENDING"; sync
+    log_msg "BOOT VERIFIED: sentinel cleared"
+  else
+    rm -f "$ZF_PENDING"; sync
+    log_msg "BOOT INSMOD FAILED"
+  fi
+}
+
+cmd_logs() {
+  echo "=== PJX110 内核与 PPS 日志 ==="
+  dmesg 2>/dev/null | grep -Ei 'pjx110_pps_runtime|OPLUS_CHG\[(CPA|PPS|UFCS)\]|oplus_third_pps_target_voltage_check|voltage_cell1' | tail -n 32
+  if [ -f "$LOG_FILE" ]; then
+    echo ""
+    echo "=== OnePPS 运行记录 ==="
+    tail -n 20 "$LOG_FILE"
+  fi
+}
+
+case "${1:-status}" in
+  status)        cmd_status ;;
+  apply)         cmd_apply "$2" ;;
+  disable)       cmd_disable ;;
+  set_boost)     cmd_set_boost "$2" ;;
+  set_pps_first) cmd_set_pps_first "$2" ;;
+  set_autoboot)  cmd_set_autoboot "$2" ;;
+  clear_fuse)    cmd_clear_fuse ;;
+  set_ufcs)      cmd_set_ufcs "$2" "$3" ;;
+  boot_run)      cmd_boot_run ;;
+  logs)          cmd_logs ;;
+  *) echo "Usage: $0 {status|apply <0|33|55>|disable|set_boost <0|1|2>|set_pps_first <0|1>|set_autoboot <0|1>|clear_fuse|set_ufcs <0|1> [0|1]|boot_run|logs}" >&2; exit 1 ;;
+esac

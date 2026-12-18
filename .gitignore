@@ -1,0 +1,9 @@
+dist/*.apk
+dist/*.idsig
+apk/signing.properties
+*.op
+*.jks
+*.keystore
+*.p12
+.DS_Store
+Thumbs.db
