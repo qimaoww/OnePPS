@@ -15,8 +15,8 @@ BOOT_LOCK="/dev/.onepps_pjx110_boot.lock"
 
 ZF_KO="$DEV_DIR/pjx110_pps_runtime.ko"
 ZF_PROFILES="$DEV_DIR/zeroflash_profiles.tsv"
-ZF_EXPECTED_KO_SHA="43e1b45a68880a3c497c654a144e4452890535948fa3a6a0aff972fdd21648b2"
-ZF_EXPECTED_PROFILES_SHA="98bb3ad6011ac47984cff00027386d9995df85f71843fb656f7b27774ed87ed0"
+ZF_EXPECTED_KO_SHA="2447c75681799a5090c6408a65a41b07d37e56f7fbd026889d58c1197eb86f3e"
+ZF_EXPECTED_PROFILES_SHA="7b04bf659ffe910a3d0ce5861fef40c3a17e162902d84f53614acfa4c33823de"
 
 ZF_MOD_PARAMS="/sys/module/pjx110_pps_runtime/parameters"
 ZF_DT_PPS="/sys/firmware/devicetree/base/soc/oplus,pps_charge"
@@ -343,34 +343,64 @@ apply_state() {
       echo "当前正在快充或接口拒绝写入，请拔掉充电线再切换" >&2
       return 2
     fi
-    [ -w "$ZF_MOD_PARAMS/pps_first" ] && printf '%s\n' "$_first" > "$ZF_MOD_PARAMS/pps_first" 2>/dev/null || true
-    [ -w "$ZF_MOD_PARAMS/boost" ] && printf '%s\n' "$_boost" > "$ZF_MOD_PARAMS/boost" 2>/dev/null || true
+    if [ -w "$ZF_MOD_PARAMS/pps_first" ] && ! printf '%s\n' "$_first" > "$ZF_MOD_PARAMS/pps_first" 2>/dev/null; then
+      echo "当前正在快充或接口拒绝写入，请拔掉充电线再切换" >&2
+      return 2
+    fi
+    if [ -w "$ZF_MOD_PARAMS/boost" ] && ! printf '%s\n' "$_boost" > "$ZF_MOD_PARAMS/boost" 2>/dev/null; then
+      echo "当前正在快充或接口拒绝写入，请拔掉充电线再切换" >&2
+      return 2
+    fi
     if [ "$(read_node "$ZF_MOD_PARAMS/profile")" != "$_target" ]; then
       echo "热切换回读校验失败，请刷新状态" >&2
       return 1
+    fi
+    if [ -r "$ZF_MOD_PARAMS/active_boost" ]; then
+      _rb="$(read_node "$ZF_MOD_PARAMS/active_boost")"
+      _eb=0
+      if [ "$_target" != "0" ]; then
+        _eb="$_boost"
+        if [ "$_eb" = "2" ] && [ "$(read_node "$ZF_MOD_PARAMS/turbo_ready")" = "0" ]; then
+          _eb=1
+        fi
+      fi
+      if [ "$_rb" != "$_eb" ]; then
+        echo "热切换加速档位回读校验失败（expect=${_eb}, got=${_rb:-?}），请刷新状态" >&2
+        return 1
+      fi
     fi
   elif [ "$_target" != "0" ]; then
     mkdir -p "$STATE_DIR" || return 1
     (umask 077; printf 'profile=%s\nboost=%s\n' "$_target" "$_boost" > "$ZF_PENDING") || return 1
     sync
-    if ! insmod "$ZF_KO" \
+    if ! _insmod_out="$(insmod "$ZF_KO" \
         "activate=1" "profile=$_target" "pps_first=$_first" "boost=$_boost" \
         "cpa_curr_off=$ZF_P_CPA_CURR" "cpa_dis_off=$ZF_P_CPA_DIS" \
         "cpa_def_off=$ZF_P_CPA_DEF" "cpa_rdy_off=$ZF_P_CPA_RDY" \
         "cpa_sup_off=$ZF_P_CPA_SUP" "cpa_xdef_off=$ZF_P_CPA_XDEF" \
         "cpa_prio_off=$ZF_P_CPA_PRIO" "cpa_stride=$ZF_P_CPA_STRIDE" \
         "cpa_lock_off=$ZF_P_CPA_LOCK" "vc_lock_off=$ZF_P_VC_LOCK" \
-        "pps_ostrat_off=$ZF_P_PPS_OSTRAT" "pps_fo_off=$ZF_P_PPS_FO" 2>&1; then
+        "pps_ostrat_off=$ZF_P_PPS_OSTRAT" "pps_fo_off=$ZF_P_PPS_FO" 2>&1)"; then
       rm -f "$ZF_PENDING"; sync
-      log_msg "INSMOD ERR: profile=${_target} boost=${_boost}"
-      echo "内核模块加载失败（可能正在快充），请拔线后重试" >&2
+      _kerr="$(dmesg 2>/dev/null | grep 'PJX110_PPS_RUNTIME:' | grep -E 'failed|mismatch|unplug|missing|invalid|expected|partial|not found' | tail -n 1 | sed 's/.*PJX110_PPS_RUNTIME:[[:space:]]*//' | tr '\r\n' '  ' | cut -c 1-160)"
+      _ierr="$(printf '%s' "$_insmod_out" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c 1-140)"
+      _detail="${_kerr:-$_ierr}"
+      log_msg "INSMOD ERR: profile=${_target} boost=${_boost} detail=${_detail}"
+      if [ -n "$_detail" ]; then
+        echo "内核模块加载失败（${_detail}），请拔线后重试" >&2
+      else
+        echo "内核模块加载失败（可能正在快充），请拔线后重试" >&2
+      fi
       return 1
     fi
     _st="$(read_node "$ZF_MOD_PARAMS/status")"
     _pf="$(read_node "$ZF_MOD_PARAMS/profile")"
     rm -f "$ZF_PENDING"; sync
     if [ "$_st" != "2" ] || [ "$_pf" != "$_target" ]; then
-      echo "模块加载状态异常（status=${_st:-?}），建议重启恢复原厂" >&2
+      _fc="$(read_node "$ZF_MOD_PARAMS/failure_code")"
+      _kerr="$(dmesg 2>/dev/null | grep 'PJX110_PPS_RUNTIME:' | grep -E 'failed|mismatch|unplug|missing|invalid|expected|partial|not found' | tail -n 1 | sed 's/.*PJX110_PPS_RUNTIME:[[:space:]]*//' | tr '\r\n' '  ' | cut -c 1-160)"
+      log_msg "INSMOD BAD STATUS: st=${_st} fc=${_fc} pf=${_pf} detail=${_kerr}"
+      echo "模块加载状态异常（status=${_st:-?} fc=${_fc:-?}${_kerr:+：$_kerr}），建议重启恢复原厂" >&2
       return 1
     fi
   fi
