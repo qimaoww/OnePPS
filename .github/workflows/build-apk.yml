@@ -1,0 +1,137 @@
+name: Build OnePPS APK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build signing type (auto uses release if secrets exist, else debug)'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - debug
+          - release
+      publish_release:
+        description: 'Publish GitHub Release (only for manual dispatch on a tag or latest main)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-apk:
+    name: Build Native APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK 34 & Build-Tools 34.0.0
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          PKGS=()
+          [ -d "$SDK/build-tools/34.0.0" ] || PKGS+=("build-tools;34.0.0")
+          [ -f "$SDK/platforms/android-34/android.jar" ] || PKGS+=("platforms;android-34")
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            echo "Installing missing SDK packages: ${PKGS[*]}"
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "${PKGS[@]}"
+          else
+            echo "Preinstalled Android SDK 34 & build-tools 34.0.0 ready."
+          fi
+
+      - name: Prepare optional release signing keystore
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ONEPPS_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ONEPPS_KEY_ALIAS }}
+          STORE_PASS: ${{ secrets.ONEPPS_STORE_PASS }}
+          KEY_PASS: ${{ secrets.ONEPPS_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEY_ALIAS" ] && [ -n "$STORE_PASS" ]; then
+            KS_FILE="$RUNNER_TEMP/onepps-release.jks"
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KS_FILE"
+            chmod 600 "$KS_FILE"
+            echo "keystore_file=$KS_FILE" >> "$GITHUB_OUTPUT"
+            echo "has_release=1" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded to runner temp."
+          else
+            echo "keystore_file=" >> "$GITHUB_OUTPUT"
+            echo "has_release=0" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; falling back to debug RSA-4096 v2+v3 signing."
+          fi
+
+      - name: Verify payloads & build signed APK
+        id: build
+        env:
+          ONEPPS_KEYSTORE: ${{ steps.signing.outputs.keystore_file }}
+          ONEPPS_KEY_ALIAS: ${{ secrets.ONEPPS_KEY_ALIAS }}
+          ONEPPS_STORE_PASS: ${{ secrets.ONEPPS_STORE_PASS }}
+          ONEPPS_KEY_PASS: ${{ secrets.ONEPPS_KEY_PASS }}
+          REQ_BUILD_TYPE: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type || 'auto' }}
+        run: |
+          set -euo pipefail
+          bash apk/build_apk.sh --build-type "$REQ_BUILD_TYPE"
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### OnePPS APK Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Package | \`${{ steps.build.outputs.package_name }}\` |"
+            echo "| Version | \`v${{ steps.build.outputs.version_name }}\` (\`${{ steps.build.outputs.version_code }}\`) |"
+            echo "| Build Type | \`${{ steps.build.outputs.build_type }}\` (APK Sig v2 + v3, RSA-4096) |"
+            echo "| Artifact | \`${{ steps.build.outputs.apk_name }}\` (${{ steps.build.outputs.apk_bytes }} bytes) |"
+            echo "| SHA-256 | \`${{ steps.build.outputs.apk_sha256 }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnePPS-v${{ steps.build.outputs.version_name }}-${{ steps.build.outputs.build_type }}
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', steps.build.outputs.version_name) }}
+          name: OnePPS ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', steps.build.outputs.version_name) }} (${{ steps.build.outputs.build_type }})
+          prerelease: ${{ contains(github.ref_name, '-') || steps.build.outputs.build_type == 'debug' }}
+          generate_release_notes: true
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/onepps-release.jks"
