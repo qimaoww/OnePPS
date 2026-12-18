@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit;
 
 public final class RootShell {
     public static final String WORK_DIR = "/data/adb/onepps";
-    public static final String PAYLOAD_STAMP = "100";
+    public static final String PAYLOAD_STAMP = "101";
     public static final String DAEMON_SOCKET = "onepps_ctl";
     public static final int ERR_ROOT_DENIED = -13;
 
@@ -174,7 +174,7 @@ public final class RootShell {
             tErr.join(2000);
             return new Result(proc.exitValue(), outBuf.toString(), errBuf.toString());
         } catch (IOException e) {
-            return new Result(ERR_ROOT_DENIED, "", "请在 KernelSU / Magisk 授予 OnePPS Root 权限");
+            return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块免 Root 联动，或授予 Root 权限");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             if (proc != null) proc.destroyForcibly();
@@ -246,7 +246,7 @@ public final class RootShell {
         Result probe = execSu(probeCmd, 6000);
         if (probe.code != 0) {
             payloadSynced = false;
-            return new Result(ERR_ROOT_DENIED, "", "请在 KernelSU / Magisk 授予 OnePPS Root 权限");
+            return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块免 Root 联动，或授予 Root 权限");
         }
 
         if (!force && "READY".equals(probe.stdout.trim())) {

@@ -1,6 +1,6 @@
-# OnePPS — 一加 / OPlus 通用零刷分区 PPS 快充控制端
+# OnePPS — 一加 / OPlus 通用动态模式 PPS 快充控制端
 
-**OnePPS** 是一款 100% 纯原生 Android 通用快充控制 APK（零 WebView、零 Gradle 依赖、零 `INTERNET` 权限），自动识别机型与已安装的 KernelSU 模块，同时支持 **KSU 模块双向联动** 与 **独立 Root 运行**，全程不刷写任何系统分区，内置四层开机防砖熔断保护。
+**OnePPS** 是一款 100% 纯原生 Android 通用快充控制 APK（零 WebView、零 Gradle 依赖、零 `INTERNET` 权限），自动识别机型与已安装的 KernelSU 模块，同时支持 **KSU 模块免 Root 联动**（配合 `PJX110-PPS-KSU v1.3.0-rc6+` 无需授予 APK Root 权限）与 **独立 Root 运行**，全程动态内存控制不刷写任何系统分区，内置开机防砖熔断保护。
 
 ## 已内置适配机型
 
@@ -24,7 +24,7 @@
 
 ## 包名与签名规范
 
-- **包名（Application ID）**：`io.github.qimaoww.onepps`（GitHub 反向域名规范，版本号 `versionCode=10000` / `versionName=1.0.0`）
+- **包名（Application ID）**：`io.github.qimaoww.onepps`（GitHub 反向域名规范，版本号 `versionCode=10100` / `versionName=1.0.1`）
 - **签名规范**：
   - **APK Signature Scheme v2 + v3**（`minSdkVersion=29`，禁用旧版 v1 以消除 Janus 风险）；
   - **RSA 4096-bit + SHA256withRSA**（PKCS12 密钥库）；

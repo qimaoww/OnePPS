@@ -15,7 +15,7 @@ BOOT_LOCK="/dev/.onepps_pjx110_boot.lock"
 
 ZF_KO="$DEV_DIR/pjx110_pps_runtime.ko"
 ZF_PROFILES="$DEV_DIR/zeroflash_profiles.tsv"
-ZF_EXPECTED_KO_SHA="2447c75681799a5090c6408a65a41b07d37e56f7fbd026889d58c1197eb86f3e"
+ZF_EXPECTED_KO_SHA="dccd5cd1b56189487df16b97085245de7e693c92d3b1e14e53e8660a2cdb4126"
 ZF_EXPECTED_PROFILES_SHA="7b04bf659ffe910a3d0ce5861fef40c3a17e162902d84f53614acfa4c33823de"
 
 ZF_MOD_PARAMS="/sys/module/pjx110_pps_runtime/parameters"
@@ -339,16 +339,47 @@ apply_state() {
   fi
 
   if [ "$ZF_LOADED" = "1" ]; then
-    if ! printf '%s\n' "$_target" > "$ZF_MOD_PARAMS/profile" 2>/dev/null; then
-      echo "当前正在快充或接口拒绝写入，请拔掉充电线再切换" >&2
-      return 2
+    _cur_p="$(read_node "$ZF_MOD_PARAMS/profile")"
+    _cur_f="$(read_node "$ZF_MOD_PARAMS/pps_first")"
+    _cur_b="$(read_node "$ZF_MOD_PARAMS/boost")"
+    _cur_ab="$(read_node "$ZF_MOD_PARAMS/active_boost")"
+    _eb=0
+    if [ "$_target" != "0" ]; then
+      _eb="$_boost"
+      if [ "$_eb" = "2" ] && [ "$(read_node "$ZF_MOD_PARAMS/turbo_ready")" = "0" ]; then
+        _eb=1
+      fi
     fi
-    if [ -w "$ZF_MOD_PARAMS/pps_first" ] && ! printf '%s\n' "$_first" > "$ZF_MOD_PARAMS/pps_first" 2>/dev/null; then
-      echo "当前正在快充或接口拒绝写入，请拔掉充电线再切换" >&2
-      return 2
+
+    _wfail=""
+    if [ "$_cur_p" != "$_target" ]; then
+      if ! _werr="$({ printf '%s\n' "$_target" > "$ZF_MOD_PARAMS/profile"; } 2>&1)"; then
+        _wfail="profile=$_target: ${_werr}"
+      fi
     fi
-    if [ -w "$ZF_MOD_PARAMS/boost" ] && ! printf '%s\n' "$_boost" > "$ZF_MOD_PARAMS/boost" 2>/dev/null; then
-      echo "当前正在快充或接口拒绝写入，请拔掉充电线再切换" >&2
+    if [ -z "$_wfail" ] && [ -w "$ZF_MOD_PARAMS/pps_first" ] && [ "$_cur_f" != "$_first" ]; then
+      if ! _werr="$({ printf '%s\n' "$_first" > "$ZF_MOD_PARAMS/pps_first"; } 2>&1)"; then
+        _wfail="pps_first=$_first: ${_werr}"
+      fi
+    fi
+    if [ -z "$_wfail" ] && [ -w "$ZF_MOD_PARAMS/boost" ] && { [ "$_cur_b" != "$_boost" ] || [ "$_cur_ab" != "$_eb" ]; }; then
+      if ! _werr="$({ printf '%s\n' "$_boost" > "$ZF_MOD_PARAMS/boost"; } 2>&1)"; then
+        _wfail="boost=$_boost: ${_werr}"
+      fi
+    fi
+    if [ -n "$_wfail" ]; then
+      _kerr="$(dmesg 2>/dev/null | grep 'PJX110_PPS_RUNTIME:' | grep -E 'failed|mismatch|unplug|missing|invalid|expected|partial|not found' | tail -n 1 | sed 's/.*PJX110_PPS_RUNTIME:[[:space:]]*//' | tr '\r\n' '  ' | cut -c 1-140)"
+      _aerr="$(printf '%s' "$_wfail" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c 1-140)"
+      log_msg "HOTSWITCH ERR: kerr=${_kerr} aerr=${_aerr}"
+      case "$_kerr $_aerr" in
+        *"unplug"*|*"fast charge active"*|*"Resource busy"*|*"busy"*)
+          echo "当前正在快充，请先拔掉充电线再切换档位" >&2
+          ;;
+        *)
+          _detail="${_kerr:-$_aerr}"
+          echo "档位切换失败（${_detail}），请拔线后重试" >&2
+          ;;
+      esac
       return 2
     fi
     if [ "$(read_node "$ZF_MOD_PARAMS/profile")" != "$_target" ]; then
@@ -357,13 +388,6 @@ apply_state() {
     fi
     if [ -r "$ZF_MOD_PARAMS/active_boost" ]; then
       _rb="$(read_node "$ZF_MOD_PARAMS/active_boost")"
-      _eb=0
-      if [ "$_target" != "0" ]; then
-        _eb="$_boost"
-        if [ "$_eb" = "2" ] && [ "$(read_node "$ZF_MOD_PARAMS/turbo_ready")" = "0" ]; then
-          _eb=1
-        fi
-      fi
       if [ "$_rb" != "$_eb" ]; then
         echo "热切换加速档位回读校验失败（expect=${_eb}, got=${_rb:-?}），请刷新状态" >&2
         return 1

@@ -1,6 +1,7 @@
 package io.github.qimaoww.onepps;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -99,8 +100,14 @@ public class MainActivity extends Activity {
 
     // Adaptive Control Card
     private TextView ctlCardTitle;
+    private TextView ctlHelpBtn;
     private TextView ctlRightBadge;
     private TextView ctlIncompatNote;
+    private String currentPowerMode = "discrete";
+
+    // Dedicated UFCS Card
+    private LinearLayout ufcsCard;
+    private TextView ufcsStatusBadge;
 
     // Discrete PPS profile controls (PJX110: 0 / 33W / 55W)
     private LinearLayout discreteGroup;
@@ -359,6 +366,11 @@ public class MainActivity extends Activity {
             LinearLayout rightCol = new LinearLayout(this);
             rightCol.setOrientation(LinearLayout.VERTICAL);
             rightCol.addView(buildControlCard());
+            LinearLayout uCard = buildUfcsCard();
+            LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            uLp.topMargin = dp(16);
+            rightCol.addView(uCard, uLp);
             LinearLayout logCard = buildLogCard(true);
             LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -379,6 +391,7 @@ public class MainActivity extends Activity {
         } else {
             addPhoneCard(contentWrap, buildPowerCard(), 14);
             addPhoneCard(contentWrap, buildControlCard(), 14);
+            addPhoneCard(contentWrap, buildUfcsCard(), 14);
             addPhoneCard(contentWrap, buildModuleCard(), 14);
             addPhoneCard(contentWrap, buildLogCard(false), 0);
         }
@@ -436,17 +449,6 @@ public class MainActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         brand.addView(title);
 
-        if (wide) {
-            TextView sub = new TextView(this);
-            sub.setText("通用快充控制端");
-            sub.setTextColor(pal.textMuted);
-            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sLp.leftMargin = dp(10);
-            brand.addView(sub, sLp);
-        }
-
         row.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         linkModePill = buildPill("--", wide ? 13.5f : 12.5f);
@@ -500,14 +502,14 @@ public class MainActivity extends Activity {
         titles.setOrientation(LinearLayout.VERTICAL);
 
         heroMainStatus = new TextView(this);
-        heroMainStatus.setText("正在识别机型与模块状态...");
+        heroMainStatus.setText("正在读取状态...");
         heroMainStatus.setTextColor(pal.text);
         heroMainStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, wide ? 20 : 18.5f);
         heroMainStatus.setTypeface(Typeface.DEFAULT_BOLD);
         titles.addView(heroMainStatus);
 
         heroSubStatus = new TextView(this);
-        heroSubStatus.setText("OnePPS · 零刷分区通用运行时控制");
+        heroSubStatus.setText("OnePPS · 动态模式");
         heroSubStatus.setTextColor(pal.textMuted);
         heroSubStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
@@ -693,14 +695,62 @@ public class MainActivity extends Activity {
 
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        WellPair vPair = addWellPair(row2, "电池电压", pal.text, 17.5f, true, true);
+        WellPair vPair = addWellPair(row2, "电池电压", pal.text, 15.5f, true, true);
         battVoltLabel = vPair.label;
         battVolt = vPair.value;
+        battVolt.setSingleLine(true);
         battCurr = addWellPair(row2, "实时电流", pal.ok, 17.5f, true, false).value;
+        battCurr.setSingleLine(true);
         card.addView(row2, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         return card;
+    }
+
+    private TextView buildHelpBtn(Runnable onClick) {
+        TextView btn = new TextView(this);
+        btn.setText("?");
+        btn.setTextColor(pal.textMuted);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setGravity(Gravity.CENTER);
+        btn.setBackground(roundedBox(pal.well, pal.border, 999, 1));
+        btn.setOnClickListener(v -> onClick.run());
+        return btn;
+    }
+
+    private void showHelpDialog(String title, String message) {
+        int themeRes = pal.dark
+                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        new AlertDialog.Builder(this, themeRes)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+
+    private void showDynamicHelp() {
+        if ("slider".equals(currentPowerMode)) {
+            showHelpDialog("动态模式",
+                    "动态模式在内存中动态调节 PPS 功率上限（18–55W），不写任何分区，重启即还原原厂状态。\n\n"
+                    + "「充电加速」开启 COOL_DOWN = 0 与亮屏不降流，完整保留原厂电压上限与高温保护。\n\n"
+                    + "开启「开机自动应用」自带开机熔断保护：若上次加载异常未完成，下次开机自动熔断跳过。");
+        } else {
+            showHelpDialog("动态模式与充电加速",
+                    "动态模式在内存中启用 PPS，不写任何分区，支持 原厂 / 33W / 55W 免重启热切（需拔线空闲切换），重启即还原原厂状态。\n\n"
+                    + "「充电加速」提供三档热切（均保留 44°C+ 高温、接口过温、过流与 4.585V 硬件满充兜底）：\n"
+                    + "• 关闭：原厂第三方曲线（4.46V/4.47V）与原厂温控；\n"
+                    + "• 均衡加速：解除亮屏 COOL_DOWN 与 LED_ON 降流，启用冰川电池 12 阶平滑曲线（4.565V/4.560V），保留 FCL 保护与 41°C 原厂温控；\n"
+                    + "• 极速：进一步拦截 FCL 提前限流，采用 4.570V/4.565V 满血退出曲线并将 41–43°C 档位调至 4.5A/4A/3A。\n\n"
+                    + "开启「开机自动应用」自带开机熔断保护：若上次加载异常未完成，下次开机自动熔断跳过。");
+        }
+    }
+
+    private void showUfcsHelp() {
+        showHelpDialog("UFCS 协议",
+                "关闭 UFCS 立即生效，不写分区。关闭后不一定切换到 PPS，充电速度可能降低。\n\n"
+                + "开启「重启后保持关闭」，下次开机自动关闭 UFCS。关掉主开关可恢复系统默认。");
     }
 
     private LinearLayout buildControlCard() {
@@ -709,17 +759,27 @@ public class MainActivity extends Activity {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        ctlCardTitle = buildCardTitle("快充控制");
-        top.addView(ctlCardTitle,
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout titleWrap = new LinearLayout(this);
+        titleWrap.setOrientation(LinearLayout.HORIZONTAL);
+        titleWrap.setGravity(Gravity.CENTER_VERTICAL);
+        ctlCardTitle = buildCardTitle("动态模式");
+        titleWrap.addView(ctlCardTitle);
+
+        ctlHelpBtn = buildHelpBtn(this::showDynamicHelp);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(22), dp(22));
+        hLp.leftMargin = dp(7);
+        titleWrap.addView(ctlHelpBtn, hLp);
+
+        top.addView(titleWrap, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         ctlRightBadge = new TextView(this);
-        ctlRightBadge.setText("零刷分区");
-        ctlRightBadge.setTextColor(pal.ok);
+        ctlRightBadge.setText("就绪");
+        ctlRightBadge.setTextColor(pal.textSec);
         ctlRightBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         ctlRightBadge.setTypeface(Typeface.DEFAULT_BOLD);
         ctlRightBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
-        ctlRightBadge.setBackground(roundedBox(pal.okSoft, pal.okBorder, 999, 1));
+        ctlRightBadge.setBackground(roundedBox(pal.well, pal.borderWell, 999, 1));
         top.addView(ctlRightBadge);
         card.addView(top);
 
@@ -746,7 +806,7 @@ public class MainActivity extends Activity {
 
         LinearLayout profRow = new LinearLayout(this);
         profRow.setOrientation(LinearLayout.HORIZONTAL);
-        DiscreteBtn b0 = buildDiscreteBtn("原厂", "0W", 0, 0, dp(4));
+        DiscreteBtn b0 = buildDiscreteBtn("原厂", "", 0, 0, dp(4));
         discBtn0 = b0.box; discBtn0Title = b0.title; discBtn0Sub = b0.sub;
         DiscreteBtn b33 = buildDiscreteBtn("33W", "11V / 3A", 33, dp(4), dp(4));
         discBtn33 = b33.box; discBtn33Title = b33.title; discBtn33Sub = b33.sub;
@@ -769,7 +829,7 @@ public class MainActivity extends Activity {
         b3Hdr.setOrientation(LinearLayout.HORIZONTAL);
         b3Hdr.setGravity(Gravity.CENTER_VERTICAL);
         TextView b3Title = new TextView(this);
-        b3Title.setText("充电加速（三档热切）");
+        b3Title.setText("充电加速");
         b3Title.setTextColor(pal.text);
         b3Title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         b3Title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -865,33 +925,21 @@ public class MainActivity extends Activity {
         divLp.bottomMargin = dp(4);
         card.addView(ctlDivider, divLp);
 
-        // Toggle rows (shown/hidden dynamically per device capability)
-        boost2Row = addToggleRow(card, "充电加速", "COOL_DOWN = 0 · 亮屏不降流", checked ->
+        // Toggle rows (clean single-line switches; details live in ? help dialogs)
+        boost2Row = addToggleRow(card, "充电加速", checked ->
                 runMutation("set_boost", checked ? "1" : "0", "", checked ? "已开启充电加速" : "已关闭充电加速"));
         boost2Row.row.setVisibility(View.GONE);
 
-        ppsFirstRow = addToggleRow(card, "PPS 优先于 UFCS", "协议仲裁优先尝试 PPS", checked ->
-                runMutation("set_pps_first", checked ? "1" : "0", "", checked ? "已开启 PPS 优先" : "已恢复默认协议优先级"));
-        ppsFirstRow.row.setVisibility(View.GONE);
-
-        ufcsRow = addToggleRow(card, "关闭 UFCS 协议", "立即生效 · 不写分区", checked -> {
-            boolean keepBoot = checked && ufcsBootRow != null && ufcsBootRow.toggle.isChecked();
-            runMutation("set_ufcs", checked ? "1" : "0", keepBoot ? "1" : "0",
-                    checked ? "已关闭 UFCS" : "已恢复系统默认 UFCS");
-        });
-        ufcsRow.row.setVisibility(View.GONE);
-
-        ufcsBootRow = addToggleRow(card, "重启保持关闭 UFCS", "开机自动应用 UFCS 关闭", checked ->
-                runMutation("set_ufcs", "1", checked ? "1" : "0",
-                        checked ? "已开启重启保持关闭 UFCS" : "已关闭 UFCS 开机自启"));
-        ufcsBootRow.row.setVisibility(View.GONE);
-
-        autoBootRow = addToggleRow(card, "开机自启", "四层防砖熔断保护", checked ->
-                runMutation("set_autoboot", checked ? "1" : "0", "", checked ? "已开启开机自启" : "已关闭开机自启"));
+        autoBootRow = addToggleRow(card, "开机自动应用", checked ->
+                runMutation("set_autoboot", checked ? "1" : "0", "", checked ? "已开启开机自动应用" : "已关闭开机自动应用"));
         autoBootRow.row.setVisibility(View.GONE);
 
+        ppsFirstRow = addToggleRow(card, "PPS 优先于 UFCS", checked ->
+                runMutation("set_pps_first", checked ? "1" : "0", "", checked ? "已开启 PPS 优先" : "已恢复默认协议顺序"));
+        ppsFirstRow.row.setVisibility(View.GONE);
+
         clearFuseBtn = new TextView(this);
-        clearFuseBtn.setText("清除开机熔断标记");
+        clearFuseBtn.setText("清除熔断标记");
         clearFuseBtn.setTextColor(pal.err);
         clearFuseBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         clearFuseBtn.setTypeface(Typeface.DEFAULT_BOLD);
@@ -907,12 +955,60 @@ public class MainActivity extends Activity {
         return card;
     }
 
+    private LinearLayout buildUfcsCard() {
+        ufcsCard = buildCard();
+        ufcsCard.setVisibility(View.GONE);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout titleWrap = new LinearLayout(this);
+        titleWrap.setOrientation(LinearLayout.HORIZONTAL);
+        titleWrap.setGravity(Gravity.CENTER_VERTICAL);
+        titleWrap.addView(buildCardTitle("UFCS 协议"));
+
+        TextView helpBtn = buildHelpBtn(this::showUfcsHelp);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(22), dp(22));
+        hLp.leftMargin = dp(7);
+        titleWrap.addView(helpBtn, hLp);
+
+        top.addView(titleWrap, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        ufcsStatusBadge = new TextView(this);
+        ufcsStatusBadge.setText("默认");
+        ufcsStatusBadge.setTextColor(pal.textSec);
+        ufcsStatusBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        ufcsStatusBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        ufcsStatusBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        ufcsStatusBadge.setBackground(roundedBox(pal.well, pal.borderWell, 999, 1));
+        top.addView(ufcsStatusBadge);
+        LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        topLp.bottomMargin = dp(4);
+        ufcsCard.addView(top, topLp);
+
+        ufcsRow = addToggleRow(ufcsCard, "关闭 UFCS", checked -> {
+            boolean keepBoot = checked && ufcsBootRow != null && ufcsBootRow.toggle.isChecked();
+            runMutation("set_ufcs", checked ? "1" : "0", keepBoot ? "1" : "0",
+                    checked ? "已关闭 UFCS" : "已恢复系统默认 UFCS");
+        });
+
+        ufcsBootRow = addToggleRow(ufcsCard, "重启后保持关闭", checked ->
+                runMutation("set_ufcs", "1", checked ? "1" : "0",
+                        checked ? "已开启重启后保持关闭" : "已关闭重启保持"));
+        ufcsBootRow.row.setVisibility(View.GONE);
+
+        return ufcsCard;
+    }
+
     private DiscreteBtn buildDiscreteBtn(String title, String sub, int watt, int leftM, int rightM) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
+        box.setPadding(dp(6), dp(6), dp(6), dp(6));
         box.setBackground(roundedBox(pal.well, pal.border, 12, 1));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(54), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(56), 1f);
         lp.leftMargin = leftM;
         lp.rightMargin = rightM;
         box.setLayoutParams(lp);
@@ -920,20 +1016,29 @@ public class MainActivity extends Activity {
         TextView tvT = new TextView(this);
         tvT.setText(title);
         tvT.setTextColor(pal.text);
-        tvT.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        tvT.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         tvT.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        box.addView(tvT);
+        tvT.setGravity(Gravity.CENTER);
+        box.addView(tvT, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView tvS = new TextView(this);
-        tvS.setText(sub);
-        tvS.setTextColor(pal.textMuted);
-        tvS.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        box.addView(tvS);
+        TextView tvS = null;
+        if (sub != null && !sub.isEmpty()) {
+            tvS = new TextView(this);
+            tvS.setText(sub);
+            tvS.setTextColor(pal.textMuted);
+            tvS.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            tvS.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            sLp.topMargin = dp(2);
+            box.addView(tvS, sLp);
+        }
 
         box.setOnClickListener(v -> {
             if (busy) return;
             if (watt == 0) {
-                runMutation("disable", "", "", "已热切回原厂");
+                runMutation("disable", "", "", "已切换原厂");
             } else {
                 runMutation("apply", String.valueOf(watt), "", "已切换 " + watt + "W");
             }
@@ -979,35 +1084,22 @@ public class MainActivity extends Activity {
         return b;
     }
 
-    private ToggleRow addToggleRow(LinearLayout parent, String title, String defaultSub, ToggleCallback cb) {
+    private ToggleRow addToggleRow(LinearLayout parent, String title, ToggleCallback cb) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(44));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
+        lp.topMargin = dp(6);
         row.setLayoutParams(lp);
-
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
 
         TextView label = new TextView(this);
         label.setText(title);
         label.setTextColor(pal.text);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         label.setTypeface(Typeface.DEFAULT_BOLD);
-        left.addView(label);
-
-        TextView sub = new TextView(this);
-        sub.setText(defaultSub);
-        sub.setTextColor(pal.textMuted);
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(2);
-        left.addView(sub, subLp);
-
-        row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         NativeSwitch sw = new NativeSwitch(this, pal, dp(48), dp(28), dp(22), dp(3));
         View.OnClickListener toggleAction = v -> {
@@ -1021,7 +1113,7 @@ public class MainActivity extends Activity {
         row.addView(sw);
 
         parent.addView(row);
-        return new ToggleRow(row, label, sub, sw);
+        return new ToggleRow(row, label, sw);
     }
 
     private LinearLayout buildModuleCard() {
@@ -1171,25 +1263,26 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void styleDiscrete(LinearLayout box, TextView title, TextView sub, boolean active, boolean enabled) {
+    private void styleDiscrete(LinearLayout box, TextView title, TextView sub, boolean active, boolean clickable) {
         if (box == null) return;
-        box.setEnabled(enabled);
-        box.setAlpha(enabled ? 1.0f : 0.48f);
+        box.setEnabled(clickable);
+        // Active selection always stays crisp full-opacity; only disabled unselected controls dim.
+        box.setAlpha((active || clickable) ? 1.0f : 0.45f);
         if (active) {
             box.setBackground(roundedBox(pal.accent, pal.accent, 12, 1));
             title.setTextColor(Color.WHITE);
-            sub.setTextColor(Color.parseColor("#FFE4E6"));
+            if (sub != null) sub.setTextColor(Color.parseColor("#FFE4E6"));
         } else {
             box.setBackground(roundedBox(pal.well, pal.border, 12, 1));
             title.setTextColor(pal.text);
-            sub.setTextColor(pal.textMuted);
+            if (sub != null) sub.setTextColor(pal.textMuted);
         }
     }
 
-    private void styleBoost3(TextView btn, boolean active, boolean isTurbo, boolean enabled) {
+    private void styleBoost3(TextView btn, boolean active, boolean isTurbo, boolean clickable) {
         if (btn == null) return;
-        btn.setEnabled(enabled);
-        btn.setAlpha(enabled ? 1.0f : 0.45f);
+        btn.setEnabled(clickable);
+        btn.setAlpha((active || clickable) ? 1.0f : 0.45f);
         if (active) {
             int col = isTurbo ? pal.turbo : pal.accent;
             btn.setBackground(roundedBox(col, col, 10, 1));
@@ -1329,8 +1422,8 @@ public class MainActivity extends Activity {
         }
 
         // 2. Hero Status Banner
-        String fwPart = (matchedFw != null && !matchedFw.isEmpty()) ? ("ColorOS " + matchedFw) : ("内核 " + shortKver);
-        heroSubStatus.setText(model + " · " + fwPart + " · " + shortKver);
+        String fwPart = (matchedFw != null && !matchedFw.isEmpty()) ? matchedFw : shortKver;
+        heroSubStatus.setText(model + " · " + fwPart);
 
         if (!capPps) {
             heroMainStatus.setText("通用充电监测模式");
@@ -1399,39 +1492,54 @@ public class MainActivity extends Activity {
         }
 
         // 3. Adaptive Control Card
+        currentPowerMode = powerMode;
         boolean canControlPps = capPps && koOk && !dtboActive;
         if ("discrete".equals(powerMode)) {
-            ctlCardTitle.setText("动态模式 · " + model);
-            ctlRightBadge.setText("零刷分区热切");
-            ctlRightBadge.setTextColor(pal.ok);
-            ctlRightBadge.setBackground(roundedBox(pal.okSoft, pal.okBorder, 999, 1));
+            ctlCardTitle.setText("动态模式");
+            ctlHelpBtn.setVisibility(View.VISIBLE);
+            int curP = loaded ? activeW : 0;
+            int curB = curP > 0 ? activeBoost : 0;
+            if (fuseTripped) {
+                ctlRightBadge.setText("已熔断");
+                ctlRightBadge.setTextColor(pal.err);
+                ctlRightBadge.setBackground(roundedBox(pal.errSoft, pal.errBorder, 999, 1));
+            } else if (curP > 0) {
+                String stBadge = curP + "W" + (curB == 2 ? " · 极速" : (curB == 1 ? " · 均衡" : " 运行中"));
+                ctlRightBadge.setText(stBadge);
+                ctlRightBadge.setTextColor(curB == 2 ? pal.turbo : pal.ok);
+                ctlRightBadge.setBackground(roundedBox(curB == 2 ? pal.turboSoft : pal.okSoft,
+                        curB == 2 ? pal.turboBorder : pal.okBorder, 999, 1));
+            } else {
+                ctlRightBadge.setText(loaded ? "已热停用" : "就绪");
+                ctlRightBadge.setTextColor(pal.textSec);
+                ctlRightBadge.setBackground(roundedBox(pal.well, pal.borderWell, 999, 1));
+            }
             discreteGroup.setVisibility(View.VISIBLE);
             sliderGroup.setVisibility(View.GONE);
             boost2Row.row.setVisibility(View.GONE);
             boost3Group.setVisibility(capBoostMax >= 2 ? View.VISIBLE : View.GONE);
 
-            int curP = loaded ? activeW : 0;
             styleDiscrete(discBtn0, discBtn0Title, discBtn0Sub, curP == 0, canControlPps && !busy && curP != 0);
             styleDiscrete(discBtn33, discBtn33Title, discBtn33Sub, curP == 33, canControlPps && !busy && curP != 33);
             styleDiscrete(discBtn55, discBtn55Title, discBtn55Sub, curP == 55, canControlPps && !busy && curP != 55);
 
             boolean boostInteract = canControlPps && !busy && curP > 0;
-            int curB = curP > 0 ? activeBoost : 0;
             styleBoost3(boost3Btn0, curP > 0 && curB == 0, false, boostInteract && curB != 0);
             styleBoost3(boost3Btn1, curP > 0 && curB == 1, false, boostInteract && curB != 1);
             styleBoost3(boost3Btn2, curP > 0 && curB == 2, true, boostInteract && curB != 2);
             if (curB == 2) {
-                boost3Hint.setText("极速 · 4.57V 满血包络");
+                boost3Hint.setText("极速");
                 boost3Hint.setTextColor(pal.turbo);
             } else if (curB == 1) {
-                boost3Hint.setText("均衡 · 冰川电池安全包络");
+                boost3Hint.setText("均衡加速");
                 boost3Hint.setTextColor(pal.accent);
             } else {
-                boost3Hint.setText(curP > 0 ? "关闭 · 原厂曲线" : "开启 33W/55W 后可用");
+                boost3Hint.setText("关闭");
                 boost3Hint.setTextColor(pal.textMuted);
             }
         } else if ("slider".equals(powerMode)) {
-            ctlCardTitle.setText("功率上限 · " + model);
+            ctlCardTitle.setText("动态模式");
+            ctlHelpBtn.setVisibility(View.VISIBLE);
             discreteGroup.setVisibility(View.GONE);
             sliderGroup.setVisibility(View.VISIBLE);
             boost2Row.row.setVisibility(capBoostMax >= 1 ? View.VISIBLE : View.GONE);
@@ -1446,11 +1554,10 @@ public class MainActivity extends Activity {
                 applyBtn.setAlpha(canControlPps ? 1.0f : 0.45f);
             }
             boost2Row.toggle.setChecked(cfgBoost >= 1);
-            boost2Row.sub.setText(cfgBoost >= 1 ? "已开启 · COOL_DOWN = 0 + 亮屏不降流" : "已关闭 · 原厂温控与亮屏策略");
-            boost2Row.sub.setTextColor(cfgBoost >= 1 ? pal.ok : pal.textMuted);
             boost2Row.setEnabled(canControlPps && !busy);
         } else {
-            ctlCardTitle.setText("设备控制 · " + model);
+            ctlCardTitle.setText("动态模式");
+            ctlHelpBtn.setVisibility(View.GONE);
             ctlRightBadge.setText("监测模式");
             ctlRightBadge.setTextColor(pal.textSec);
             ctlRightBadge.setBackground(roundedBox(pal.well, pal.borderWell, 999, 1));
@@ -1466,42 +1573,41 @@ public class MainActivity extends Activity {
             ctlIncompatNote.setVisibility(View.GONE);
         }
 
-        // PPS First toggle (PJX110)
-        ppsFirstRow.row.setVisibility(capPpsFirst ? View.VISIBLE : View.GONE);
-        if (capPpsFirst) {
-            ppsFirstRow.toggle.setChecked(ppsFirstOn);
-            ppsFirstRow.sub.setText(ppsFirstOn ? "已开启 · 协议仲裁优先 PPS" : "已关闭 · 遵循系统默认协议顺序");
-            ppsFirstRow.sub.setTextColor(ppsFirstOn ? pal.ok : pal.textMuted);
-            ppsFirstRow.setEnabled(canControlPps && !busy);
-        }
+        // Divider visibility
+        ctlDivider.setVisibility((capPps || capPpsFirst) ? View.VISIBLE : View.GONE);
 
-        // Universal UFCS toggles
-        ufcsRow.row.setVisibility(capUfcs ? View.VISIBLE : View.GONE);
-        if (capUfcs) {
-            ufcsRow.toggle.setChecked(ufcsDisabled);
-            ufcsRow.sub.setText(ufcsDisabled ? "已关闭 UFCS · 立即生效" : "未拦截 · 保留系统默认 UFCS");
-            ufcsRow.sub.setTextColor(ufcsDisabled ? pal.accent : pal.textMuted);
-            ufcsRow.setEnabled(!busy);
-
-            ufcsBootRow.row.setVisibility(ufcsDisabled ? View.VISIBLE : View.GONE);
-            ufcsBootRow.toggle.setChecked(ufcsBoot);
-            ufcsBootRow.sub.setText(ufcsBoot ? "已开启 · 下次开机自动关闭 UFCS" : "仅本次运行生效，重启恢复默认");
-            ufcsBootRow.sub.setTextColor(ufcsBoot ? pal.ok : pal.textMuted);
-            ufcsBootRow.setEnabled(ufcsDisabled && !busy);
-        } else {
-            ufcsBootRow.row.setVisibility(View.GONE);
-        }
-
-        // Auto-boot toggle & Fuse clear button
+        // Auto-boot toggle & PPS First toggle
         autoBootRow.row.setVisibility(capPps ? View.VISIBLE : View.GONE);
         if (capPps) {
             autoBootRow.toggle.setChecked(autoStartOn);
-            autoBootRow.sub.setText(autoStartOn ? "已开启 · 四层防砖熔断保护" : "已关闭 · 重启后恢复原厂状态");
-            autoBootRow.sub.setTextColor(autoStartOn ? pal.ok : pal.textMuted);
             boolean bootAllow = canControlPps && !busy && (!"discrete".equals(powerMode) || (loaded && activeW > 0) || autoStartOn);
             autoBootRow.setEnabled(bootAllow);
         }
+
+        ppsFirstRow.row.setVisibility(capPpsFirst ? View.VISIBLE : View.GONE);
+        if (capPpsFirst) {
+            ppsFirstRow.toggle.setChecked(ppsFirstOn);
+            ppsFirstRow.setEnabled(canControlPps && !busy);
+        }
+
         clearFuseBtn.setVisibility(fuseTripped ? View.VISIBLE : View.GONE);
+
+        // Dedicated UFCS Card
+        if (ufcsCard != null) {
+            ufcsCard.setVisibility(capUfcs ? View.VISIBLE : View.GONE);
+            if (capUfcs) {
+                ufcsStatusBadge.setText(ufcsDisabled ? "已关闭" : "默认");
+                ufcsStatusBadge.setTextColor(ufcsDisabled ? pal.accent : pal.textSec);
+                ufcsStatusBadge.setBackground(roundedBox(
+                        ufcsDisabled ? pal.accentSoft : pal.well,
+                        ufcsDisabled ? pal.accentBorder : pal.borderWell, 999, 1));
+                ufcsRow.toggle.setChecked(ufcsDisabled);
+                ufcsRow.setEnabled(!busy);
+                ufcsBootRow.row.setVisibility(ufcsDisabled ? View.VISIBLE : View.GONE);
+                ufcsBootRow.toggle.setChecked(ufcsBoot);
+                ufcsBootRow.setEnabled(ufcsDisabled && !busy);
+            }
+        }
 
         // 4. Module & Driver Card
         modCardTitle.setText(isKsu ? "KSU 模块与驱动状态" : "模块与驱动状态");
@@ -1657,7 +1763,7 @@ public class MainActivity extends Activity {
         if (hasDualCell) {
             int deltaMv = (int) Math.round(Math.abs(c1 - c2) * 1000.0);
             battVoltLabel.setText("双电芯电压 · Δ" + deltaMv + "mV");
-            battVolt.setText(String.format(Locale.US, "%.2f / %.2f V", c1, c2));
+            battVolt.setText(String.format(Locale.US, "%.2f / %.2fV", c1, c2));
         } else {
             battVoltLabel.setText("电池电压");
             battVolt.setText(!Double.isNaN(battV) ? String.format(Locale.US, "%.3f V", battV) : "--");
@@ -1690,14 +1796,14 @@ public class MainActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 if (mySeq != stateSeq.get()) return;
                 if (res.code == RootShell.ERR_ROOT_DENIED) {
-                    linkModeText.setText("未授权 Root");
+                    linkModeText.setText("未连接");
                     stylePill(linkModePill, linkModeDot, linkModeText, pal.err, pal.errSoft, pal.errBorder);
-                    heroMainStatus.setText("未检测到 Root 权限");
-                    heroSubStatus.setText("请在 KernelSU / Magisk 中为 OnePPS 授予 Root 权限");
+                    heroMainStatus.setText("未连接模块或 Root");
+                    heroSubStatus.setText("刷入 KSU 模块即可免 Root 使用，或授予 Root 权限");
                     heroBadgeBox.setBackground(roundedBox(pal.errSoft, pal.errBorder, 14, 1));
                     heroBadgeDot.setBackground(circleDot(pal.err, 13));
                     if (!silent) {
-                        showFloatingToast("err", "请在 KernelSU / Magisk 授予 Root 权限");
+                        showFloatingToast("err", "请刷入 KSU 模块免 Root 联动，或授予 Root 权限");
                     }
                     return;
                 }
@@ -1796,10 +1902,9 @@ public class MainActivity extends Activity {
     private static final class ToggleRow {
         final LinearLayout row;
         final TextView title;
-        final TextView sub;
         final NativeSwitch toggle;
-        ToggleRow(LinearLayout row, TextView title, TextView sub, NativeSwitch toggle) {
-            this.row = row; this.title = title; this.sub = sub; this.toggle = toggle;
+        ToggleRow(LinearLayout row, TextView title, NativeSwitch toggle) {
+            this.row = row; this.title = title; this.toggle = toggle;
         }
         void setEnabled(boolean en) {
             row.setEnabled(en);
