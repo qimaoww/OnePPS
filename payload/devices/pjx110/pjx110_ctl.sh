@@ -254,13 +254,18 @@ cmd_status() {
   _run_mode="apk_standalone"
   _mod_active=0
   _mod_ver=""
+  _cap_dtbo=0
   if ksu_module_active; then
     _run_mode="ksu_linked"
     _mod_active=1
+    if [ -f "$KSU_MOD_DIR/bin/dtbo_state.sh" ]; then
+      _cap_dtbo=1
+    fi
     if [ -r "$KSU_MOD_DIR/module.prop" ]; then
       _mod_ver="$(sed -n 's/^version=//p' "$KSU_MOD_DIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')"
     fi
   fi
+  kv cap_dtbo "$_cap_dtbo"
   kv run_mode "$_run_mode"
   kv mod_active "$_mod_active"
   kv mod_version "$_mod_ver"
@@ -651,6 +656,72 @@ cmd_logs() {
   fi
 }
 
+cmd_dtbo_require() {
+  if ! ksu_module_active || [ ! -f "$KSU_MOD_DIR/bin/dtbo_state.sh" ]; then
+    echo "DTBO 模式仅在刷入 PJX110-PPS-KSU 模块联动时可用" >&2
+    return 1
+  fi
+  return 0
+}
+
+cmd_dtbo_status() {
+  cmd_dtbo_require || exit 1
+  /system/bin/sh "$KSU_MOD_DIR/bin/dtbo_state.sh"
+}
+
+cmd_dtbo_mode() {
+  cmd_dtbo_require || exit 1
+  case "${1:-}" in
+    enable)
+      /system/bin/sh "$KSU_MOD_DIR/bin/patch_mode.sh" enable
+      ;;
+    recheck)
+      /system/bin/sh "$KSU_MOD_DIR/bin/patch_mode.sh" recheck
+      ;;
+    promote)
+      /system/bin/sh "$KSU_MOD_DIR/bin/promote_full.sh"
+      ;;
+    select_static)
+      _snap="$(/system/bin/sh "$KSU_MOD_DIR/bin/dtbo_state.sh" 2>/dev/null || true)"
+      _slot="$(printf '%s\n' "$_snap" | sed -n 's/^slot_suffix=//p' | head -n 1 | tr -d '\r')"
+      _sha="$(printf '%s\n' "$_snap" | sed -n 's/^sha256=//p' | head -n 1 | tr -d '\r')"
+      if [ -z "$_slot" ] || [ -z "$_sha" ]; then
+        echo "无法读取当前槽位或 DTBO 哈希，请先校验 DTBO" >&2
+        exit 1
+      fi
+      /system/bin/sh "$KSU_MOD_DIR/bin/select_static_full.sh" "$_slot" "$_sha"
+      ;;
+    *)
+      echo "不支持的 DTBO 模式操作: ${1:-}" >&2
+      exit 22
+      ;;
+  esac
+}
+
+cmd_dtbo_apply() {
+  cmd_dtbo_require || exit 1
+  _target="${1:-}"
+  case "$_target" in
+    stock|pps33|pps55) ;;
+    *)
+      echo "不支持的 DTBO 档位: $_target" >&2
+      exit 22
+      ;;
+  esac
+  _snap="$(/system/bin/sh "$KSU_MOD_DIR/bin/dtbo_state.sh" 2>/dev/null || true)"
+  _mm="$(printf '%s\n' "$_snap" | sed -n 's/^management_mode=//p' | head -n 1 | tr -d '\r')"
+  if [ "$_mm" = "patch" ]; then
+    /system/bin/sh "$KSU_MOD_DIR/bin/patch_toggle.sh" "$_target"
+  else
+    /system/bin/sh "$KSU_MOD_DIR/bin/toggle.sh" "$_target"
+  fi
+}
+
+cmd_reboot() {
+  sync
+  /system/bin/svc power reboot 2>/dev/null || /system/bin/reboot
+}
+
 case "${1:-status}" in
   status)        cmd_status ;;
   apply)         cmd_apply "$2" ;;
@@ -662,5 +733,9 @@ case "${1:-status}" in
   set_ufcs)      cmd_set_ufcs "$2" "$3" ;;
   boot_run)      cmd_boot_run ;;
   logs)          cmd_logs ;;
-  *) echo "Usage: $0 {status|apply <0|33|55>|disable|set_boost <0|1|2>|set_pps_first <0|1>|set_autoboot <0|1>|clear_fuse|set_ufcs <0|1> [0|1]|boot_run|logs}" >&2; exit 1 ;;
+  dtbo_status)   cmd_dtbo_status ;;
+  dtbo_mode)     cmd_dtbo_mode "$2" ;;
+  dtbo_apply)    cmd_dtbo_apply "$2" ;;
+  reboot)        cmd_reboot ;;
+  *) echo "Usage: $0 {status|apply <0|33|55>|disable|set_boost <0|1|2>|set_pps_first <0|1>|set_autoboot <0|1>|clear_fuse|set_ufcs <0|1> [0|1]|boot_run|logs|dtbo_status|dtbo_mode <...>|dtbo_apply <stock|pps33|pps55>|reboot}" >&2; exit 1 ;;
 esac

@@ -246,6 +246,7 @@ handle_opd2407() {
       kv cap_boost_max 1
       kv cap_pps_first 0
       kv cap_dual_cell 0
+      kv cap_dtbo 0
       kv ko_name "opd2407_pps_cpa.ko"
       kv dtbo_active 0
       _raw="$(/system/bin/sh "$_ctl" status 2>/dev/null)"
@@ -306,6 +307,10 @@ handle_pjx110() {
     set_ufcs)      /system/bin/sh "$_pctl" set_ufcs "$_arg1" "${_arg2:-0}" ;;
     boot_run)      /system/bin/sh "$_pctl" boot_run ;;
     logs)          /system/bin/sh "$_pctl" logs ;;
+    dtbo_status)   /system/bin/sh "$_pctl" dtbo_status ;;
+    dtbo_mode)     /system/bin/sh "$_pctl" dtbo_mode "$_arg1" ;;
+    dtbo_apply)    /system/bin/sh "$_pctl" dtbo_apply "$_arg1" ;;
+    reboot)        /system/bin/sh "$_pctl" reboot ;;
     *)             echo "PJX110 不支持的操作: $_act" >&2; exit 22 ;;
   esac
 }
@@ -331,6 +336,7 @@ handle_generic() {
       kv cap_boost_max 0
       kv cap_pps_first 0
       kv cap_dual_cell 0
+      kv cap_dtbo 0
       kv ko_name ""
       kv ko_supported 0
       kv dtbo_active 0

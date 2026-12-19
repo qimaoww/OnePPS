@@ -22,13 +22,14 @@ import java.util.concurrent.TimeUnit;
 
 public final class RootShell {
     public static final String WORK_DIR = "/data/adb/onepps";
-    public static final String PAYLOAD_STAMP = "101";
+    public static final String PAYLOAD_STAMP = "110";
     public static final String DAEMON_SOCKET = "onepps_ctl";
     public static final int ERR_ROOT_DENIED = -13;
 
     private static final Set<String> ALLOWED_ACTIONS = new HashSet<>(Arrays.asList(
             "status", "apply", "disable", "set_boost", "set_pps_first",
-            "set_autoboot", "clear_fuse", "set_ufcs", "logs"
+            "set_autoboot", "clear_fuse", "set_ufcs", "logs",
+            "dtbo_status", "dtbo_mode", "dtbo_apply", "reboot"
     ));
 
     private static volatile boolean payloadSynced = false;
@@ -290,24 +291,52 @@ public final class RootShell {
         }
         String c1 = arg1 == null ? "" : arg1.trim();
         String c2 = arg2 == null ? "" : arg2.trim();
-        if (!c1.isEmpty() && !c1.matches("^[0-9]{1,3}$")) {
-            return new Result(-22, "", "参数格式无效");
-        }
-        if (!c2.isEmpty() && !c2.matches("^[0-9]{1,3}$")) {
-            return new Result(-22, "", "参数格式无效");
+        if ("dtbo_mode".equals(action)) {
+            if (!("enable".equals(c1) || "recheck".equals(c1) || "promote".equals(c1) || "select_static".equals(c1)) || !c2.isEmpty()) {
+                return new Result(-22, "", "参数格式无效");
+            }
+        } else if ("dtbo_apply".equals(action)) {
+            if (!("stock".equals(c1) || "pps33".equals(c1) || "pps55".equals(c1)) || !c2.isEmpty()) {
+                return new Result(-22, "", "参数格式无效");
+            }
+        } else {
+            if (!c1.isEmpty() && !c1.matches("^[0-9]{1,3}$")) {
+                return new Result(-22, "", "参数格式无效");
+            }
+            if (!c2.isEmpty() && !c2.matches("^[0-9]{1,3}$")) {
+                return new Result(-22, "", "参数格式无效");
+            }
         }
 
-        long timeout = ("apply".equals(action) || "disable".equals(action) || "set_boost".equals(action)) ? 15000 : 10000;
+        long timeout;
+        if ("dtbo_mode".equals(action) || "dtbo_apply".equals(action)) {
+            timeout = 95000;
+        } else if ("dtbo_status".equals(action)) {
+            timeout = 65000;
+        } else if ("apply".equals(action) || "disable".equals(action) || "set_boost".equals(action)) {
+            timeout = 15000;
+        } else {
+            timeout = 10000;
+        }
 
-        // 1. Primary path: Rootless KSU daemon socket ("\0onepps_ctl") if present
+        // 1. Primary path: Rootless KSU daemon socket (@onepps_ctl) if present
+        boolean oldDaemonReject = false;
         Result daemonRes = callDaemon(action, c1, c2, (int) timeout);
         if (daemonRes != null) {
-            return daemonRes;
+            if (daemonRes.code == 22 && "INVALID_CMD".equals(daemonRes.stderr.trim())
+                    && (action.startsWith("dtbo_") || "reboot".equals(action))) {
+                oldDaemonReject = true;
+            } else {
+                return daemonRes;
+            }
         }
 
         // 2. Universal Root path (auto-links KSU module if installed, or runs standalone payload)
         Result init = ensureReady(ctx, false);
         if (init.code != 0) {
+            if (oldDaemonReject) {
+                return new Result(22, "", "当前 KSU 模块不支持免 Root 控制 DTBO，请升级模块或授予 Root 权限");
+            }
             return init;
         }
 

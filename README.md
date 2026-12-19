@@ -6,7 +6,7 @@
 
 | 机型代号 | 设备 | 覆盖版本 | 支持特性 |
 |---|---|---|---|
-| **PJX110 / corvette** | 一加 Ace 3 Pro | ColorOS 15 / 16 / 17 全部 21 个版本（GKI 6.1） | 免重启热切 `原厂 / 33W / 55W`、三档充电加速（`关闭 / 均衡加速 / 极速` 冰川电池 `4.57V` 安全包络）、`PPS 优先于 UFCS`、`关闭 UFCS`（含重启保持）、双电芯电压与压差监测、开机熔断保护 |
+| **PJX110 / corvette** | 一加 Ace 3 Pro | ColorOS 15 / 16 / 17 全部 21 个版本（GKI 6.1） | 免重启热切 `原厂 / 33W / 55W`、三档充电加速（`关闭 / 均衡加速 / 极速` 冰川电池 `4.57V` 安全包络）、`PPS 优先于 UFCS`、`关闭 UFCS`（含重启保持）、双电芯电压与压差监测、开机熔断保护；刷入 `PJX110-PPS-KSU` 模块联动时额外解锁统一 `DTBO 模式`（全分区 / 补丁、保留 AVB、校验与救援恢复） |
 | **OPD2407 / OP615AL1** | 一加平板（MT6897） | ColorOS 15 / 16 共 12 个内核 / 14 个正式版 ROM | `18–55W` 连续功率上限 + `33W / 45W / 55W` 预设、安全充电加速（`COOL_DOWN = 0` + 亮屏不降流）、`关闭 UFCS`（接口可用时）、四层开机防砖熔断 |
 | **其他一加 / OPlus 机型** | 通用监测模式 | 任意 Root 设备 | 实时充电功率 / 协议 / 温度 / 电压 / 电流 / `COOL_DOWN` 监测、通用 `UFCS_DISABLE` 开关、内核充电日志 |
 
@@ -24,7 +24,7 @@
 
 ## 包名与签名规范
 
-- **包名（Application ID）**：`io.github.qimaoww.onepps`（GitHub 反向域名规范，版本号 `versionCode=10100` / `versionName=1.0.1`）
+- **包名（Application ID）**：`io.github.qimaoww.onepps`（GitHub 反向域名规范，版本号 `versionCode=11000` / `versionName=1.1.0`）
 - **签名规范**：
   - **APK Signature Scheme v2 + v3**（`minSdkVersion=29`，禁用旧版 v1 以消除 Janus 风险）；
   - **RSA 4096-bit + SHA256withRSA**（PKCS12 密钥库）；
