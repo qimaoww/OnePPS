@@ -39,6 +39,11 @@ ksu_module_active() {
   [ ! -f "$KSU_MOD_DIR/remove" ]
 }
 
+ksu_module_supports_turbo() {
+  [ -f "$KSU_MOD_DIR/bin/zeroflash_control.sh" ] && \
+  grep -q '55:0:0:2' "$KSU_MOD_DIR/bin/zeroflash_control.sh" 2>/dev/null
+}
+
 read_node() {
   if [ -r "$1" ]; then
     head -n 1 "$1" 2>/dev/null | tr -d '\r'
@@ -315,12 +320,20 @@ apply_state() {
   # If KSU module is active, delegate directly to its zeroflash_control.sh for 100% sync
   if ksu_module_active; then
     remove_service_hook
+    if [ "$_boost" = "2" ] && ! ksu_module_supports_turbo; then
+      echo "当前 KSU 模块版本过旧（不支持极速），请升级模块至 v1.3.0-rc4+ 或卸载旧模块" >&2
+      return 1
+    fi
     _out="$(/system/bin/sh "$KSU_MOD_DIR/bin/zeroflash_control.sh" set "$_target" "$_boot" "$_first" "$_boost" 2>&1)"
     _rc=$?
     _res="$(printf '%s\n' "$_out" | sed -n 's/^result=//p' | head -n 1)"
     _msg="$(printf '%s\n' "$_out" | sed -n 's/^message=//p' | head -n 1)"
     if [ "$_rc" -ne 0 ] || [ "$_res" != "applied" ]; then
-      echo "${_msg:-动态模式切换失败，请拔掉充电线后重试}" >&2
+      if [ "$_boost" = "2" ] && [ "$_msg" = "无效的动态模式参数" ]; then
+        echo "当前 KSU 模块版本过旧（不支持极速），请升级模块至 v1.3.0-rc4+ 或卸载旧模块" >&2
+      else
+        echo "${_msg:-动态模式切换失败，请拔掉充电线后重试}" >&2
+      fi
       return 1
     fi
     log_msg "KSU_SET OK: profile=${_target} boot=${_boot} pps_first=${_first} boost=${_boost}"
