@@ -1453,9 +1453,8 @@ public class ChargeHistoryActivity extends Activity
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         OnePpsDialog.of(this, pal)
-                .badge("充放电存档", OnePpsDialog.TONE_ACCENT)
-                .title("存档上限设置")
-                .subtitle("本地保留 1–200 次，超出后自动淘汰最早记录")
+                .title("存档上限")
+                .subtitle("1–200 次，超出自动淘汰最早记录")
                 .customView(wrap)
                 .negative("取消", null)
                 .positive("保存", () -> {
@@ -1470,12 +1469,10 @@ public class ChargeHistoryActivity extends Activity
 
     private void confirmClearAllArchives() {
         OnePpsDialog.of(this, pal)
-                .badge("不可撤销", OnePpsDialog.TONE_DANGER)
                 .title("清空历史存档")
-                .subtitle("共 " + store.getArchives().size() + " 条历史充放电记录")
-                .bullet("仅清空已归档历史记录，不影响正在记录的当前充放电周期", OnePpsDialog.TONE_AMBER)
+                .message("删除全部 " + store.getArchives().size() + " 条历史记录，不影响当前周期。")
                 .negative("取消", null)
-                .positive("确认清空", OnePpsDialog.TONE_DANGER, () -> {
+                .positive("清空", OnePpsDialog.TONE_DANGER, () -> {
                     selectedArchiveId = SEL_LIVE_AUTO;
                     store.clearAllArchives();
                     showToast("已清空");
