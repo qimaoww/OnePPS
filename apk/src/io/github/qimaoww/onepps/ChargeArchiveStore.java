@@ -1,0 +1,685 @@
+package io.github.qimaoww.onepps;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+public final class ChargeArchiveStore {
+    public static final int DEFAULT_MAX_ARCHIVES = 20;
+    public static final int MIN_MAX_ARCHIVES = 1;
+    public static final int MAX_MAX_ARCHIVES = 200;
+
+    private static final String PREF_NAME = "onepps_archive_cfg";
+    private static final String KEY_MAX_ARCHIVES = "max_archives";
+    private static final int MAX_SESSION_POINTS = 2400;
+    private static final long SESSION_GAP_MS = 15L * 60L * 1000L;
+    private static final int AUTO_ARCHIVE_MIN_CHG_SAMPLES = 5;
+    private static final long AUTO_ARCHIVE_MIN_SPAN_MS = 12_000L;
+    private static final int UNPLUG_DEBOUNCE_SAMPLES = 3;
+
+    public static final class Sample {
+        public final long ts;
+        public final double current;  // signed A (+ charging, - discharging)
+        public final double power;    // W (>= 0)
+        public final double vbat;     // pack V
+        public final double usbV;     // V (NaN when offline)
+        public final double temp;     // °C (NaN if unknown)
+        public final int soc;         // 0..100 or -1
+        public final boolean charging;
+        public final double usbPower; // W (NaN when offline)
+        public final double cellV;    // single-cell V (NaN if unknown)
+
+        public Sample(long ts, double current, double power, double vbat, double usbV,
+                      double temp, int soc, boolean charging) {
+            this(ts, current, power, vbat, usbV, temp, soc, charging, Double.NaN, Double.NaN);
+        }
+
+        public Sample(long ts, double current, double power, double vbat, double usbV,
+                      double temp, int soc, boolean charging, double usbPower, double cellV) {
+            this.ts = ts;
+            this.current = current;
+            this.power = power;
+            this.vbat = vbat;
+            this.usbV = usbV;
+            this.temp = temp;
+            this.soc = soc;
+            this.charging = charging;
+            this.usbPower = usbPower;
+            this.cellV = cellV;
+        }
+    }
+
+    public static final class SessionMeta {
+        public final long id;
+        public final long startTs;
+        public final long endTs;
+        public final int startSoc;
+        public final int endSoc;
+        public final double peakPower;
+        public final double avgPower;
+        public final double peakCurrent;
+        public final double avgCurrent;
+        public final double peakTemp;
+        public final double avgTemp;
+        public final double startTemp;
+        public final double maxUsbV;
+        public final double peakUsbPower;
+        public final double whAdded;
+        public final double latestCellV;
+        public final int sampleCount;
+        public final String protocol;
+        public final String profile;
+        public final boolean chargingSession;
+
+        public SessionMeta(long id, long startTs, long endTs, int startSoc, int endSoc,
+                           double peakPower, double avgPower, double peakCurrent, double avgCurrent,
+                           double peakTemp, double avgTemp, double startTemp,
+                           double maxUsbV, double peakUsbPower, double whAdded, double latestCellV,
+                           int sampleCount, String protocol, String profile, boolean chargingSession) {
+            this.id = id;
+            this.startTs = startTs;
+            this.endTs = endTs;
+            this.startSoc = startSoc;
+            this.endSoc = endSoc;
+            this.peakPower = peakPower;
+            this.avgPower = avgPower;
+            this.peakCurrent = peakCurrent;
+            this.avgCurrent = avgCurrent;
+            this.peakTemp = peakTemp;
+            this.avgTemp = avgTemp;
+            this.startTemp = startTemp;
+            this.maxUsbV = maxUsbV;
+            this.peakUsbPower = peakUsbPower;
+            this.whAdded = whAdded;
+            this.latestCellV = latestCellV;
+            this.sampleCount = sampleCount;
+            this.protocol = protocol != null ? protocol : "";
+            this.profile = profile != null ? profile : "";
+            this.chargingSession = chargingSession;
+        }
+
+        JSONObject toJson() throws Exception {
+            JSONObject o = new JSONObject();
+            o.put("id", id);
+            o.put("startTs", startTs);
+            o.put("endTs", endTs);
+            o.put("startSoc", startSoc);
+            o.put("endSoc", endSoc);
+            o.put("peakPower", safeNum(peakPower));
+            o.put("avgPower", safeNum(avgPower));
+            o.put("peakCurrent", safeNum(peakCurrent));
+            o.put("avgCurrent", safeNum(avgCurrent));
+            o.put("peakTemp", safeNum(peakTemp));
+            o.put("avgTemp", safeNum(avgTemp));
+            o.put("startTemp", safeNum(startTemp));
+            o.put("maxUsbV", safeNum(maxUsbV));
+            o.put("peakUsbPower", safeNum(peakUsbPower));
+            o.put("whAdded", safeNum(whAdded));
+            o.put("latestCellV", safeNum(latestCellV));
+            o.put("sampleCount", sampleCount);
+            o.put("protocol", protocol);
+            o.put("profile", profile);
+            o.put("chargingSession", chargingSession);
+            return o;
+        }
+
+        private static double safeNum(double v) {
+            return (Double.isNaN(v) || Double.isInfinite(v)) ? 0.0 : v;
+        }
+
+        static SessionMeta fromJson(JSONObject o) {
+            double avgT = o.has("avgTemp") ? o.optDouble("avgTemp", Double.NaN) : Double.NaN;
+            double stT = o.has("startTemp") ? o.optDouble("startTemp", Double.NaN) : Double.NaN;
+            double pUsb = o.has("peakUsbPower") ? o.optDouble("peakUsbPower", Double.NaN) : Double.NaN;
+            double wh = o.optDouble("whAdded", 0.0);
+            double cellV = o.has("latestCellV") ? o.optDouble("latestCellV", Double.NaN) : Double.NaN;
+            return new SessionMeta(
+                    o.optLong("id", 0L),
+                    o.optLong("startTs", 0L),
+                    o.optLong("endTs", 0L),
+                    o.optInt("startSoc", -1),
+                    o.optInt("endSoc", -1),
+                    o.optDouble("peakPower", 0.0),
+                    o.optDouble("avgPower", 0.0),
+                    o.optDouble("peakCurrent", 0.0),
+                    o.optDouble("avgCurrent", 0.0),
+                    o.optDouble("peakTemp", 0.0),
+                    avgT, stT,
+                    o.optDouble("maxUsbV", 0.0),
+                    pUsb, wh, cellV,
+                    o.optInt("sampleCount", 0),
+                    o.optString("protocol", ""),
+                    o.optString("profile", ""),
+                    o.optBoolean("chargingSession", true)
+            );
+        }
+    }
+
+    public interface Listener {
+        void onArchiveStoreChanged();
+    }
+
+    private static ChargeArchiveStore instance;
+
+    public static synchronized ChargeArchiveStore get(Context ctx) {
+        if (instance == null) {
+            instance = new ChargeArchiveStore(ctx.getApplicationContext());
+        }
+        return instance;
+    }
+
+    private final Context appCtx;
+    private final File dir;
+    private final File indexFile;
+    private final File liveFile;
+    private final File liveMetaFile;
+    private final List<Sample> livePoints = new ArrayList<>();
+    private final List<SessionMeta> archives = new ArrayList<>();
+    private final List<Listener> listeners = new ArrayList<>();
+
+    private String liveProtocol = "";
+    private String liveProfile = "";
+    private int liveChgSamples = 0;
+    private int consecutiveDischarging = 0;
+
+    private ChargeArchiveStore(Context ctx) {
+        this.appCtx = ctx;
+        this.dir = new File(ctx.getFilesDir(), "charge_archives");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        this.indexFile = new File(dir, "index.json");
+        this.liveFile = new File(dir, "live_session.tsv");
+        this.liveMetaFile = new File(dir, "live_meta.json");
+        loadIndex();
+        loadLive();
+    }
+
+    public synchronized void addListener(Listener l) {
+        if (l != null && !listeners.contains(l)) listeners.add(l);
+    }
+
+    public synchronized void removeListener(Listener l) {
+        listeners.remove(l);
+    }
+
+    private void notifyListeners() {
+        List<Listener> copy;
+        synchronized (this) {
+            copy = new ArrayList<>(listeners);
+        }
+        for (Listener l : copy) {
+            l.onArchiveStoreChanged();
+        }
+    }
+
+    public int getMaxArchives() {
+        SharedPreferences sp = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        int v = sp.getInt(KEY_MAX_ARCHIVES, DEFAULT_MAX_ARCHIVES);
+        return Math.max(MIN_MAX_ARCHIVES, Math.min(MAX_MAX_ARCHIVES, v));
+    }
+
+    public synchronized void setMaxArchives(int limit) {
+        int clamped = Math.max(MIN_MAX_ARCHIVES, Math.min(MAX_MAX_ARCHIVES, limit));
+        appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_MAX_ARCHIVES, clamped)
+                .apply();
+        pruneArchivesLocked(clamped);
+        saveIndexLocked();
+        notifyListeners();
+    }
+
+    public void recordSample(long ts, double current, double power, double vbat, double usbV,
+                             double temp, int soc, boolean charging, String protocol, String profile) {
+        recordSample(ts, current, power, vbat, usbV, temp, soc, charging, protocol, profile, Double.NaN, Double.NaN);
+    }
+
+    public void recordSample(long ts, double current, double power, double vbat, double usbV,
+                             double temp, int soc, boolean charging, String protocol, String profile,
+                             double usbPower, double cellV) {
+        if (Double.isNaN(current) && Double.isNaN(power) && Double.isNaN(vbat) && Double.isNaN(usbV)) {
+            return;
+        }
+        Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, charging, usbPower, cellV);
+        synchronized (this) {
+            boolean hadLive = !livePoints.isEmpty();
+            Sample last = hadLive ? livePoints.get(livePoints.size() - 1) : null;
+
+            // Time gap > 15 min: archive completed charging session if qualified, then start clean
+            if (last != null && (ts - last.ts > SESSION_GAP_MS || ts < last.ts)) {
+                autoArchiveLiveIfQualifiedLocked();
+                resetLiveLocked();
+                last = null;
+            }
+
+            if (charging) {
+                consecutiveDischarging = 0;
+                // Transition from pure discharging history to a fresh charging run
+                if (liveChgSamples == 0 && !livePoints.isEmpty()) {
+                    resetLiveLocked();
+                    last = null;
+                }
+                if (protocol != null && !protocol.isEmpty() && !"未连接".equals(protocol)) {
+                    liveProtocol = protocol;
+                }
+                if (profile != null && !profile.isEmpty()) {
+                    liveProfile = profile;
+                }
+            } else {
+                if (liveChgSamples > 0) {
+                    consecutiveDischarging++;
+                    if (consecutiveDischarging >= UNPLUG_DEBOUNCE_SAMPLES) {
+                        autoArchiveLiveIfQualifiedLocked();
+                        resetLiveLocked();
+                        last = null;
+                    }
+                }
+            }
+
+            if (last != null && ts - last.ts < 800L) {
+                livePoints.set(livePoints.size() - 1, next);
+            } else {
+                livePoints.add(next);
+                if (charging) liveChgSamples++;
+                if (livePoints.size() > MAX_SESSION_POINTS) {
+                    compressOldestHalfLocked();
+                }
+            }
+            saveLiveLocked();
+        }
+        notifyListeners();
+    }
+
+    public synchronized SessionMeta archiveCurrentNow() {
+        if (livePoints.size() < 2) return null;
+        SessionMeta meta = buildMeta(livePoints, liveProtocol, liveProfile, liveChgSamples > 0);
+        writeArchiveLocked(meta, new ArrayList<>(livePoints));
+        notifyListeners();
+        return meta;
+    }
+
+    public synchronized void clearLive() {
+        resetLiveLocked();
+        saveLiveLocked();
+        notifyListeners();
+    }
+
+    public synchronized boolean deleteArchive(long id) {
+        int idx = -1;
+        for (int i = 0; i < archives.size(); i++) {
+            if (archives.get(i).id == id) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) return false;
+        archives.remove(idx);
+        File f = sessionFile(id);
+        if (f.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+        }
+        saveIndexLocked();
+        notifyListeners();
+        return true;
+    }
+
+    public synchronized void clearAllArchives() {
+        for (SessionMeta m : archives) {
+            File f = sessionFile(m.id);
+            if (f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+        archives.clear();
+        saveIndexLocked();
+        notifyListeners();
+    }
+
+    public synchronized List<Sample> getLiveSamples() {
+        return new ArrayList<>(livePoints);
+    }
+
+    public synchronized SessionMeta getLiveSummary() {
+        if (livePoints.isEmpty()) return null;
+        return buildMeta(livePoints, liveProtocol, liveProfile, liveChgSamples > 0);
+    }
+
+    public synchronized List<SessionMeta> getArchives() {
+        return new ArrayList<>(archives);
+    }
+
+    public synchronized List<Sample> loadArchiveSamples(long id) {
+        return readSamplesFile(sessionFile(id));
+    }
+
+    private void autoArchiveLiveIfQualifiedLocked() {
+        if (liveChgSamples < AUTO_ARCHIVE_MIN_CHG_SAMPLES || livePoints.size() < AUTO_ARCHIVE_MIN_CHG_SAMPLES) {
+            return;
+        }
+        long span = livePoints.get(livePoints.size() - 1).ts - livePoints.get(0).ts;
+        if (span < AUTO_ARCHIVE_MIN_SPAN_MS) return;
+        // Trim trailing non-charging debounce points before archiving
+        int end = livePoints.size();
+        while (end > 2 && !livePoints.get(end - 1).charging) {
+            end--;
+        }
+        List<Sample> slice = new ArrayList<>(livePoints.subList(0, end));
+        if (slice.size() < AUTO_ARCHIVE_MIN_CHG_SAMPLES) return;
+        SessionMeta meta = buildMeta(slice, liveProtocol, liveProfile, true);
+        writeArchiveLocked(meta, slice);
+    }
+
+    private void writeArchiveLocked(SessionMeta meta, List<Sample> pts) {
+        // Avoid duplicate ID collision if archived twice within same millisecond
+        long id = meta.id;
+        boolean exists = true;
+        while (exists) {
+            exists = false;
+            for (SessionMeta m : archives) {
+                if (m.id == id) {
+                    id++;
+                    exists = true;
+                    break;
+                }
+            }
+        }
+        SessionMeta finalMeta = (id == meta.id) ? meta : new SessionMeta(
+                id, meta.startTs, meta.endTs, meta.startSoc, meta.endSoc,
+                meta.peakPower, meta.avgPower, meta.peakCurrent, meta.avgCurrent,
+                meta.peakTemp, meta.avgTemp, meta.startTemp,
+                meta.maxUsbV, meta.peakUsbPower, meta.whAdded, meta.latestCellV,
+                meta.sampleCount, meta.protocol, meta.profile, meta.chargingSession);
+        writeSamplesFile(sessionFile(finalMeta.id), pts);
+        archives.add(0, finalMeta);
+        pruneArchivesLocked(getMaxArchives());
+        saveIndexLocked();
+    }
+
+    private void pruneArchivesLocked(int maxKeep) {
+        while (archives.size() > maxKeep) {
+            SessionMeta removed = archives.remove(archives.size() - 1);
+            File f = sessionFile(removed.id);
+            if (f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    private void resetLiveLocked() {
+        livePoints.clear();
+        liveProtocol = "";
+        liveProfile = "";
+        liveChgSamples = 0;
+        consecutiveDischarging = 0;
+    }
+
+    // Preserve entire charge timeline even on multi-hour sessions by thinning oldest half 2:1 (peak-preserving)
+    private void compressOldestHalfLocked() {
+        int half = livePoints.size() / 2;
+        List<Sample> compacted = new ArrayList<>(livePoints.size() - half / 2);
+        for (int i = 0; i < half; i += 2) {
+            if (i + 1 < half) {
+                Sample a = livePoints.get(i);
+                Sample b = livePoints.get(i + 1);
+                double pa = Double.isNaN(a.power) ? -1 : a.power;
+                double pb = Double.isNaN(b.power) ? -1 : b.power;
+                compacted.add(pb > pa ? b : a);
+            } else {
+                compacted.add(livePoints.get(i));
+            }
+        }
+        compacted.addAll(livePoints.subList(half, livePoints.size()));
+        livePoints.clear();
+        livePoints.addAll(compacted);
+    }
+
+    public static SessionMeta buildMeta(List<Sample> pts, String protocol, String profile, boolean chargingSession) {
+        long startTs = pts.get(0).ts;
+        long endTs = pts.get(pts.size() - 1).ts;
+        int startSoc = -1;
+        int endSoc = -1;
+        double peakPower = Double.NaN, sumPower = 0; int cntPower = 0;
+        double peakCurPos = Double.NaN, peakCurAbs = -1, peakCurSigned = Double.NaN;
+        double sumCur = 0; int cntCur = 0;
+        double peakTemp = Double.NaN, sumTemp = 0, startTemp = Double.NaN; int cntTemp = 0;
+        double maxUsbV = Double.NaN;
+        double peakUsbPower = Double.NaN;
+        double latestCellV = Double.NaN;
+        double whAdded = 0.0;
+
+        Sample prev = null;
+        for (Sample s : pts) {
+            if (s.soc >= 0) {
+                if (startSoc < 0) startSoc = s.soc;
+                endSoc = s.soc;
+            }
+            if (!Double.isNaN(s.power)) {
+                if (Double.isNaN(peakPower) || s.power > peakPower) peakPower = s.power;
+                sumPower += s.power;
+                cntPower++;
+            }
+            if (!Double.isNaN(s.current)) {
+                if (s.current > 0 && (Double.isNaN(peakCurPos) || s.current > peakCurPos)) {
+                    peakCurPos = s.current;
+                }
+                if (Math.abs(s.current) >= peakCurAbs) {
+                    peakCurAbs = Math.abs(s.current);
+                    peakCurSigned = s.current;
+                }
+                sumCur += s.current;
+                cntCur++;
+            }
+            if (!Double.isNaN(s.temp)) {
+                if (Double.isNaN(startTemp)) startTemp = s.temp;
+                if (Double.isNaN(peakTemp) || s.temp > peakTemp) peakTemp = s.temp;
+                sumTemp += s.temp;
+                cntTemp++;
+            }
+            if (!Double.isNaN(s.usbV) && s.usbV > 3.5 && (Double.isNaN(maxUsbV) || s.usbV > maxUsbV)) {
+                maxUsbV = s.usbV;
+            }
+            if (!Double.isNaN(s.usbPower) && s.usbPower > 0.1
+                    && (Double.isNaN(peakUsbPower) || s.usbPower > peakUsbPower)) {
+                peakUsbPower = s.usbPower;
+            }
+            if (!Double.isNaN(s.cellV) && s.cellV > 2.0) {
+                latestCellV = s.cellV;
+            } else if (!Double.isNaN(s.vbat) && s.vbat > 2.0) {
+                latestCellV = s.vbat > 5.5 ? (s.vbat / 2.0) : s.vbat;
+            }
+            if (prev != null && !Double.isNaN(prev.power) && !Double.isNaN(s.power)) {
+                long dtMs = s.ts - prev.ts;
+                if (dtMs > 0 && dtMs <= 60_000L) {
+                    if (!chargingSession || prev.charging || s.charging) {
+                        whAdded += ((prev.power + s.power) * 0.5) * (dtMs / 3_600_000.0);
+                    }
+                }
+            }
+            prev = s;
+        }
+        double peakCur = !Double.isNaN(peakCurPos) ? peakCurPos : peakCurSigned;
+        double avgPower = cntPower > 0 ? sumPower / cntPower : Double.NaN;
+        double avgCur = cntCur > 0 ? sumCur / cntCur : Double.NaN;
+        double avgTemp = cntTemp > 0 ? sumTemp / cntTemp : Double.NaN;
+        return new SessionMeta(
+                endTs > 0 ? endTs : System.currentTimeMillis(),
+                startTs, endTs, startSoc, endSoc,
+                peakPower, avgPower, peakCur, avgCur,
+                peakTemp, avgTemp, startTemp,
+                maxUsbV, peakUsbPower, whAdded, latestCellV,
+                pts.size(), protocol, profile, chargingSession
+        );
+    }
+
+    private File sessionFile(long id) {
+        return new File(dir, "session_" + id + ".tsv");
+    }
+
+    private void loadIndex() {
+        archives.clear();
+        if (!indexFile.exists()) return;
+        try {
+            String text = readText(indexFile);
+            JSONArray arr = new JSONArray(text);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null) {
+                    SessionMeta m = SessionMeta.fromJson(o);
+                    if (m.id > 0 && sessionFile(m.id).exists()) {
+                        archives.add(m);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void saveIndexLocked() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (SessionMeta m : archives) {
+                arr.put(m.toJson());
+            }
+            writeTextAtomic(indexFile, arr.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private void loadLive() {
+        List<Sample> loaded = readSamplesFile(liveFile);
+        if (loaded.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        Sample tail = loaded.get(loaded.size() - 1);
+        if (now - tail.ts > SESSION_GAP_MS || tail.ts > now + 60_000L) {
+            // If old unarchived live session was a real charge, preserve it!
+            int chg = 0;
+            for (Sample s : loaded) if (s.charging) chg++;
+            if (chg >= AUTO_ARCHIVE_MIN_CHG_SAMPLES && tail.ts - loaded.get(0).ts >= AUTO_ARCHIVE_MIN_SPAN_MS) {
+                loadLiveMeta();
+                SessionMeta m = buildMeta(loaded, liveProtocol, liveProfile, true);
+                writeArchiveLocked(m, loaded);
+            }
+            resetLiveLocked();
+            saveLiveLocked();
+            return;
+        }
+        loadLiveMeta();
+        livePoints.addAll(loaded);
+        int chg = 0;
+        for (Sample s : livePoints) if (s.charging) chg++;
+        liveChgSamples = chg;
+    }
+
+    private void loadLiveMeta() {
+        if (!liveMetaFile.exists()) return;
+        try {
+            JSONObject o = new JSONObject(readText(liveMetaFile));
+            liveProtocol = o.optString("protocol", "");
+            liveProfile = o.optString("profile", "");
+        } catch (Exception ignored) {}
+    }
+
+    private void saveLiveLocked() {
+        writeSamplesFile(liveFile, livePoints);
+        try {
+            JSONObject o = new JSONObject();
+            o.put("protocol", liveProtocol);
+            o.put("profile", liveProfile);
+            writeTextAtomic(liveMetaFile, o.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private static List<Sample> readSamplesFile(File f) {
+        List<Sample> out = new ArrayList<>();
+        if (f == null || !f.exists()) return out;
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] p = line.split("\t", -1);
+                if (p.length < 5) continue;
+                long ts = Long.parseLong(p[0]);
+                double cur = parseOpt(p[1]);
+                double pwr = parseOpt(p[2]);
+                double vb = parseOpt(p[3]);
+                double uv = parseOpt(p[4]);
+                double tmp = p.length > 5 ? parseOpt(p[5]) : Double.NaN;
+                int soc = p.length > 6 ? parseIntOpt(p[6], -1) : -1;
+                boolean chg = p.length > 7 ? "1".equals(p[7]) : (!Double.isNaN(cur) && cur > 0.05);
+                double usbP = p.length > 8 ? parseOpt(p[8]) : Double.NaN;
+                double cellV = p.length > 9 ? parseOpt(p[9]) : Double.NaN;
+                out.add(new Sample(ts, cur, pwr, vb, uv, tmp, soc, chg, usbP, cellV));
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private static void writeSamplesFile(File f, List<Sample> pts) {
+        StringBuilder sb = new StringBuilder(pts.size() * 48);
+        for (Sample s : pts) {
+            sb.append(s.ts).append('\t')
+                    .append(fmtOpt(s.current)).append('\t')
+                    .append(fmtOpt(s.power)).append('\t')
+                    .append(fmtOpt(s.vbat)).append('\t')
+                    .append(fmtOpt(s.usbV)).append('\t')
+                    .append(fmtOpt(s.temp)).append('\t')
+                    .append(s.soc >= 0 ? s.soc : "").append('\t')
+                    .append(s.charging ? '1' : '0').append('\t')
+                    .append(fmtOpt(s.usbPower)).append('\t')
+                    .append(fmtOpt(s.cellV)).append('\n');
+        }
+        writeTextAtomic(f, sb.toString());
+    }
+
+    private static String readText(File f) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            char[] buf = new char[2048];
+            int n;
+            while ((n = br.read(buf)) >= 0) sb.append(buf, 0, n);
+        }
+        return sb.toString();
+    }
+
+    private static void writeTextAtomic(File f, String content) {
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(content.getBytes(StandardCharsets.UTF_8));
+            fos.getFD().sync();
+        } catch (Exception ignored) {
+            return;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        tmp.renameTo(f);
+    }
+
+    private static double parseOpt(String s) {
+        if (s == null || s.isEmpty()) return Double.NaN;
+        try { return Double.parseDouble(s); } catch (NumberFormatException e) { return Double.NaN; }
+    }
+
+    private static int parseIntOpt(String s, int def) {
+        if (s == null || s.isEmpty()) return def;
+        try { return Integer.parseInt(s); } catch (NumberFormatException e) { return def; }
+    }
+
+    private static String fmtOpt(double v) {
+        return Double.isNaN(v) || Double.isInfinite(v) ? "" : String.format(Locale.US, "%.3f", v);
+    }
+}

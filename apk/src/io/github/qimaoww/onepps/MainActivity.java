@@ -2,9 +2,13 @@ package io.github.qimaoww.onepps;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -17,6 +21,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.ClipDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -42,13 +47,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements ChargeMonitorService.StateListener {
     private static final int SLIDER_MIN_W = 18;
     private static final int SLIDER_MAX_W = 55;
     private static final long POLL_INTERVAL_MS = 2500L;
+    private static final String PREF_UPDATE = "onepps_update";
+    private static final String KEY_IGNORED_TAG = "ignored_tag";
 
     private ThemePalette pal;
     private ExecutorService executor;
+    private ExecutorService updateExecutor;
     private Handler mainHandler;
 
     // Integrated brand & frosted channel capsule inside Hero Meter Card
@@ -65,7 +73,7 @@ public class MainActivity extends Activity {
     private LinearLayout disconnectedCard;
     private View connectedWrap;
 
-    // Hero Deep Obsidian-Cobalt Precision Power Instrument
+    // Hero Cobalt Precision Power Instrument (WebUI-aligned)
     private MeterCardView meterCard;
     private View meterStatusBar;
     private TextView meterStatusText;
@@ -74,14 +82,22 @@ public class MainActivity extends Activity {
     private BoltIconView meterSocBolt;
     private TextView meterSocVal;
     private LedSocMatrixView meterSocMatrix;
-    private PowerTelemetryRailView meterPowerRail;
     private TextView meterTempVal;
     private TextView meterVoltVal;
     private TextView meterCurrVal;
+    private LinearLayout cellVoltSection;
+    private TextView cell1ValText;
+    private TextView cell2ValText;
+    private TextView cellDeltaText;
+    private TextView cellWarnBadge;
+    private TextView cellAlertText;
+    private ChargeArchiveStore scopeStore;
+    private TelemetryScopeView telemetryScope;
+    private int scopeChannel = TelemetryScopeView.CH_CURRENT;
 
     // Unified PPS Mode Card (Dynamic + optional KSU-linked DTBO switcher)
     private LinearLayout controlCard;
-    private View ctlAccentBar;
+    private CardIconView ctlTitleIcon;
     private TextView ctlTitleText;
     private TextView ctlStatusText;
     private LinearLayout engineTabBar;
@@ -98,14 +114,16 @@ public class MainActivity extends Activity {
     private TextView ctlActionBtn;
     private LinearLayout ctlBody;
 
-    // Mode A1: PJX110 Discrete (0 / 33W / 55W + flat 3-tier boost)
+    // Mode A1: PJX110 Discrete (0 / 33W / 55W + WebUI-aligned 3-tier boost box)
     private LinearLayout discreteGroup;
     private TileBtn discBtn0;
     private TileBtn discBtn33;
     private TileBtn discBtn55;
-    private View boostDivider;
     private LinearLayout boost3Section;
-    private TextView boost3Vbat;
+    private CardIconView boost3Icon;
+    private TextView boost3Label;
+    private TextView boost3Badge;
+    private LinearLayout boost3Tray;
     private TextView boost3Btn0;
     private TextView boost3Btn1;
     private TextView boost3Btn2;
@@ -147,15 +165,19 @@ public class MainActivity extends Activity {
 
     // Dedicated UFCS Card
     private LinearLayout ufcsCard;
-    private View ufcsAccentBar;
+    private CardIconView ufcsTitleIcon;
     private TextView ufcsStatusText;
     private ToggleRow ufcsRow;
     private ToggleRow ufcsBootRow;
 
     // Collapsible Status Details Card
     private LinearLayout detailsCard;
+    private LinearLayout detailsUpdateBadge;
+    private TextView detailsUpdateBadgeText;
     private ChevronIconView detailsChevron;
     private LinearLayout detailsBody;
+    private ToggleRow keepAliveRow;
+    private KvRow kvAppVersion;
     private KvRow kvDeviceKernel;
     private KvRow kvModule;
     private KvRow kvDtboFamily;
@@ -169,12 +191,17 @@ public class MainActivity extends Activity {
     private KvRow kvFuse;
     private TextView toggleLogBtn;
     private TextView copyLogBtn;
+    private TextView checkUpdateBtn;
     private ScrollView logScroll;
     private TextView logOutput;
 
     // Runtime state
     private boolean busy = false;
     private boolean dtboBusy = false;
+    private boolean updateChecking = false;
+    private boolean startupUpdatePrompted = false;
+    private UpdateChecker.CheckResult availableUpdate = null;
+    private String appVersionName = "1.2.0";
     private boolean userTouchedWatt = false;
     private boolean isResumed = false;
     private boolean firstResumeHandled = false;
@@ -211,17 +238,25 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         executor = Executors.newSingleThreadExecutor();
+        updateExecutor = Executors.newSingleThreadExecutor();
         mainHandler = new Handler(Looper.getMainLooper());
+        appVersionName = resolveAppVersionName();
+        scopeStore = ChargeArchiveStore.get(getApplicationContext());
+        ChargeMonitorService.syncServiceState(getApplicationContext());
         detailsExpanded = isWideLayout();
         rebuildUi();
         fetchStatus(false);
+        checkForUpdates(false);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         isResumed = true;
+        ChargeMonitorService.addStateListener(this);
+        if (keepAliveRow != null) keepAliveRow.toggle.setChecked(ChargeMonitorService.isEnabled(this));
         if (firstResumeHandled) {
+            if (telemetryScope != null) telemetryScope.refreshFromStore();
             fetchStatus(false);
         } else {
             firstResumeHandled = true;
@@ -233,12 +268,23 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         isResumed = false;
+        ChargeMonitorService.removeStateListener(this);
         mainHandler.removeCallbacks(pollTask);
+    }
+
+    @Override
+    public void onKeepAliveStateChanged(boolean enabled, boolean running) {
+        if (!isFinishing() && !isDestroyed() && keepAliveRow != null) {
+            keepAliveRow.toggle.setChecked(enabled);
+        }
     }
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (telemetryScope != null) {
+            scopeChannel = telemetryScope.getChannel();
+        }
         if (!detailsUserToggled) {
             detailsExpanded = isWideLayout();
         }
@@ -251,6 +297,7 @@ public class MainActivity extends Activity {
         if (logOutput != null && !lastLogs.isEmpty()) {
             logOutput.setText(lastLogs);
         }
+        renderUpdateState();
     }
 
     @Override
@@ -263,6 +310,9 @@ public class MainActivity extends Activity {
         }
         if (executor != null) {
             executor.shutdownNow();
+        }
+        if (updateExecutor != null) {
+            updateExecutor.shutdownNow();
         }
     }
 
@@ -301,14 +351,6 @@ public class MainActivity extends Activity {
         if (strokeDp > 0) {
             d.setStroke(Math.max(1, dp(strokeDp)), stroke);
         }
-        return d;
-    }
-
-    private GradientDrawable gradientStrokeBox(int start, int end, int stroke, float radiusDp) {
-        GradientDrawable d = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR, new int[]{start, end});
-        d.setCornerRadius(dp(radiusDp));
-        d.setStroke(Math.max(1, dp(1)), stroke);
         return d;
     }
 
@@ -459,7 +501,7 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(18), dp(18), dp(18), dp(18));
-        card.setBackground(roundedStrokeBox(pal.card, pal.cardStroke, 20, 1));
+        card.setBackground(roundedBox(pal.card, 22));
         return card;
     }
 
@@ -474,15 +516,6 @@ public class MainActivity extends Activity {
         return v;
     }
 
-    private View buildHudAccentBar(int color) {
-        View bar = new View(this);
-        bar.setBackground(roundedBox(color, 2));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(3), dp(14));
-        lp.rightMargin = dp(8);
-        bar.setLayoutParams(lp);
-        return bar;
-    }
-
     private TextView buildHelpBtn(Runnable onClick) {
         TextView btn = new TextView(this);
         btn.setText("?");
@@ -490,7 +523,12 @@ public class MainActivity extends Activity {
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         btn.setTypeface(Typeface.DEFAULT_BOLD);
         btn.setGravity(Gravity.CENTER);
-        btn.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 6, 1));
+        btn.setIncludeFontPadding(false);
+        GradientDrawable ring = new GradientDrawable();
+        ring.setShape(GradientDrawable.OVAL);
+        ring.setColor(Color.TRANSPARENT);
+        ring.setStroke(Math.max(1, dp(1.5f)), pal.muted);
+        btn.setBackground(ring);
         btn.setOnClickListener(v -> onClick.run());
         return btn;
     }
@@ -694,7 +732,7 @@ public class MainActivity extends Activity {
         card.addView(title);
 
         TextView msg = new TextView(this);
-        msg.setText("刷入 KSU 模块即可免 Root 联动，或授予 Root 权限后重试。");
+        msg.setText("刷入 KSU 模块即可启用 KSU 联动，或授予 Root 权限后重试。");
         msg.setTextColor(Color.parseColor("#C7D2E4FF"));
         msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         msg.setLineSpacing(dp(4), 1.0f);
@@ -709,7 +747,7 @@ public class MainActivity extends Activity {
         retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         retry.setTypeface(Typeface.DEFAULT_BOLD);
         retry.setGravity(Gravity.CENTER);
-        retry.setBackground(gradientStrokeBox(pal.blueStart, pal.blueEnd, pal.blueRim, 12));
+        retry.setBackground(roundedBox(pal.blue, 12));
         retry.setOnClickListener(v -> fetchStatus(false));
         LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
@@ -720,7 +758,7 @@ public class MainActivity extends Activity {
     }
 
     private MeterCardView buildMeterCard() {
-        meterCard = new MeterCardView(this, pal, dp(22));
+        meterCard = new MeterCardView(this, pal, dp(24));
         meterCard.setOrientation(LinearLayout.VERTICAL);
         meterCard.setPadding(dp(18), dp(16), dp(18), dp(16));
 
@@ -734,7 +772,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         midLp.topMargin = dp(14);
-        midLp.bottomMargin = dp(12);
+        midLp.bottomMargin = dp(14);
         mid.setLayoutParams(midLp);
 
         LinearLayout pLeft = new LinearLayout(this);
@@ -745,15 +783,18 @@ public class MainActivity extends Activity {
         stRow.setGravity(Gravity.CENTER_VERTICAL);
 
         meterStatusBar = new View(this);
-        meterStatusBar.setBackground(roundedBox(Color.parseColor("#80BEDCFF"), 2));
-        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(dp(10), dp(3));
-        sbLp.rightMargin = dp(6);
+        GradientDrawable sbDot = new GradientDrawable();
+        sbDot.setShape(GradientDrawable.OVAL);
+        sbDot.setColor(Color.parseColor("#D5E0FF"));
+        meterStatusBar.setBackground(sbDot);
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        sbLp.rightMargin = dp(7);
         stRow.addView(meterStatusBar, sbLp);
 
         meterStatusText = new TextView(this);
         meterStatusText.setText("读取中");
         meterStatusText.setTextColor(pal.meterSubtle);
-        meterStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        meterStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         meterStatusText.setTypeface(Typeface.DEFAULT_BOLD);
         stRow.addView(meterStatusText);
         pLeft.addView(stRow);
@@ -763,33 +804,34 @@ public class MainActivity extends Activity {
         wRow.setBaselineAligned(true);
         LinearLayout.LayoutParams wRowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wRowLp.topMargin = dp(3);
+        wRowLp.topMargin = dp(4);
         wRow.setLayoutParams(wRowLp);
 
         meterWattsVal = new TextView(this);
         meterWattsVal.setText("0.00");
         meterWattsVal.setTextColor(Color.WHITE);
         meterWattsVal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 42);
-        meterWattsVal.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        meterWattsVal.setTypeface(Typeface.DEFAULT_BOLD);
+        meterWattsVal.setFontFeatureSettings("tnum");
         meterWattsVal.setIncludeFontPadding(false);
         wRow.addView(meterWattsVal);
 
         TextView wUnit = new TextView(this);
         wUnit.setText(" W");
-        wUnit.setTextColor(Color.parseColor("#7CC4FF"));
-        wUnit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        wUnit.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        wUnit.setTextColor(pal.meterSubtle);
+        wUnit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        wUnit.setTypeface(Typeface.DEFAULT_BOLD);
         wRow.addView(wUnit);
         pLeft.addView(wRow);
 
         meterUsbLine = new TextView(this);
         meterUsbLine.setText("USB 输入 —");
-        meterUsbLine.setTextColor(Color.parseColor("#D1D2E8FF"));
-        meterUsbLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        meterUsbLine.setTextColor(pal.meterSubtle);
+        meterUsbLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         meterUsbLine.setSingleLine(true);
         LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        uLp.topMargin = dp(3);
+        uLp.topMargin = dp(4);
         pLeft.addView(meterUsbLine, uLp);
 
         mid.addView(pLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -814,7 +856,8 @@ public class MainActivity extends Activity {
         meterSocVal.setText("--%");
         meterSocVal.setTextColor(Color.WHITE);
         meterSocVal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-        meterSocVal.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        meterSocVal.setTypeface(Typeface.DEFAULT_BOLD);
+        meterSocVal.setFontFeatureSettings("tnum");
         meterSocVal.setIncludeFontPadding(false);
         socRow.addView(meterSocVal);
         socCol.addView(socRow);
@@ -828,16 +871,9 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         meterCard.addView(mid);
 
-        // 3. Real-time Wattage Telemetry Beam (0W — mid — PEAK)
-        meterPowerRail = new PowerTelemetryRailView(this);
-        LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(22));
-        prLp.bottomMargin = dp(12);
-        meterCard.addView(meterPowerRail, prLp);
-
-        // 4. Precision hairline + 3 cockpit telemetry columns with vertical dividers
+        // 3. Precision hairline + 3 cockpit telemetry columns
         View div = new View(this);
-        div.setBackgroundColor(Color.parseColor("#3396D2FF"));
+        div.setBackgroundColor(pal.meterHairline);
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
         divLp.bottomMargin = dp(12);
@@ -854,12 +890,131 @@ public class MainActivity extends Activity {
         meterCard.addView(mets, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // 3b. Dual-Cell Individual Voltages + Red Anomaly Alert (visible on dual-cell devices or cell anomaly)
+        cellVoltSection = new LinearLayout(this);
+        cellVoltSection.setOrientation(LinearLayout.VERTICAL);
+        cellVoltSection.setVisibility(View.GONE);
+        LinearLayout.LayoutParams cvSecLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cvSecLp.topMargin = dp(10);
+
+        View cellDiv = new View(this);
+        cellDiv.setBackgroundColor(Color.parseColor("#24FFFFFF"));
+        LinearLayout.LayoutParams cdLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        cdLp.bottomMargin = dp(9);
+        cellVoltSection.addView(cellDiv, cdLp);
+
+        LinearLayout cellRow = new LinearLayout(this);
+        cellRow.setOrientation(LinearLayout.HORIZONTAL);
+        cellRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView c1Lbl = new TextView(this);
+        c1Lbl.setText("电芯1");
+        c1Lbl.setTextColor(Color.parseColor("#BFE0FF"));
+        c1Lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        c1Lbl.setSingleLine(true);
+        cellRow.addView(c1Lbl);
+
+        cell1ValText = new TextView(this);
+        cell1ValText.setText("—");
+        cell1ValText.setTextColor(Color.WHITE);
+        cell1ValText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        cell1ValText.setTypeface(Typeface.DEFAULT_BOLD);
+        cell1ValText.setFontFeatureSettings("tnum");
+        cell1ValText.setSingleLine(true);
+        LinearLayout.LayoutParams c1vLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        c1vLp.leftMargin = dp(5);
+        cellRow.addView(cell1ValText, c1vLp);
+
+        View cMidDiv = new View(this);
+        cMidDiv.setBackgroundColor(Color.parseColor("#2EFFFFFF"));
+        LinearLayout.LayoutParams cmLp = new LinearLayout.LayoutParams(Math.max(1, dp(1)), dp(12));
+        cmLp.leftMargin = dp(10);
+        cmLp.rightMargin = dp(10);
+        cellRow.addView(cMidDiv, cmLp);
+
+        TextView c2Lbl = new TextView(this);
+        c2Lbl.setText("电芯2");
+        c2Lbl.setTextColor(Color.parseColor("#BFE0FF"));
+        c2Lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        c2Lbl.setSingleLine(true);
+        cellRow.addView(c2Lbl);
+
+        cell2ValText = new TextView(this);
+        cell2ValText.setText("—");
+        cell2ValText.setTextColor(Color.WHITE);
+        cell2ValText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        cell2ValText.setTypeface(Typeface.DEFAULT_BOLD);
+        cell2ValText.setFontFeatureSettings("tnum");
+        cell2ValText.setSingleLine(true);
+        LinearLayout.LayoutParams c2vLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        c2vLp.leftMargin = dp(5);
+        cellRow.addView(cell2ValText, c2vLp);
+
+        View cSpacer = new View(this);
+        cellRow.addView(cSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        cellDeltaText = new TextView(this);
+        cellDeltaText.setText("");
+        cellDeltaText.setTextColor(Color.parseColor("#CBE3FF"));
+        cellDeltaText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        cellDeltaText.setTypeface(Typeface.DEFAULT_BOLD);
+        cellDeltaText.setFontFeatureSettings("tnum");
+        cellDeltaText.setSingleLine(true);
+        cellRow.addView(cellDeltaText);
+
+        cellWarnBadge = new TextView(this);
+        cellWarnBadge.setText("!");
+        cellWarnBadge.setTextColor(Color.WHITE);
+        cellWarnBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        cellWarnBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        cellWarnBadge.setGravity(Gravity.CENTER);
+        cellWarnBadge.setIncludeFontPadding(false);
+        GradientDrawable wbBg = new GradientDrawable();
+        wbBg.setShape(GradientDrawable.OVAL);
+        wbBg.setColor(Color.parseColor("#EF4444"));
+        cellWarnBadge.setBackground(wbBg);
+        cellWarnBadge.setVisibility(View.GONE);
+        LinearLayout.LayoutParams wbLp = new LinearLayout.LayoutParams(dp(17), dp(17));
+        wbLp.leftMargin = dp(6);
+        cellRow.addView(cellWarnBadge, wbLp);
+
+        cellVoltSection.addView(cellRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        cellAlertText = new TextView(this);
+        cellAlertText.setText("");
+        cellAlertText.setTextColor(Color.parseColor("#FFE4E4"));
+        cellAlertText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        cellAlertText.setTypeface(Typeface.DEFAULT_BOLD);
+        cellAlertText.setLineSpacing(dp(2), 1.0f);
+        cellAlertText.setPadding(dp(10), dp(7), dp(10), dp(7));
+        cellAlertText.setBackground(roundedBox(Color.parseColor("#66DC2626"), 10));
+        cellAlertText.setVisibility(View.GONE);
+        LinearLayout.LayoutParams caLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        caLp.topMargin = dp(8);
+        cellVoltSection.addView(cellAlertText, caLp);
+
+        meterCard.addView(cellVoltSection, cvSecLp);
+
+        // 4. Sci-Fi Live Charging Telemetry Waveform Scope (tap to open full-screen history & archive page)
+        telemetryScope = new TelemetryScopeView(this, scopeStore, scopeChannel, () ->
+                startActivity(new Intent(this, ChargeHistoryActivity.class)));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scLp.topMargin = dp(13);
+        meterCard.addView(telemetryScope, scLp);
+
         return meterCard;
     }
 
     private void addVerticalMeterDivider(LinearLayout parent) {
         View v = new View(this);
-        v.setBackgroundColor(Color.parseColor("#2E96D2FF"));
+        v.setBackgroundColor(Color.parseColor("#24FFFFFF"));
         parent.addView(v, new LinearLayout.LayoutParams(Math.max(1, dp(1)), dp(26)));
     }
 
@@ -872,13 +1027,17 @@ public class MainActivity extends Activity {
         k.setText(label);
         k.setTextColor(Color.parseColor("#C7C4DEFF"));
         k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        col.addView(k);
+        k.setGravity(Gravity.CENTER);
+        col.addView(k, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView v = new TextView(this);
         v.setText("—");
         v.setTextColor(Color.WHITE);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        v.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setFontFeatureSettings("tnum");
+        v.setGravity(Gravity.CENTER);
         v.setSingleLine(true);
         LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -892,7 +1051,7 @@ public class MainActivity extends Activity {
     private LinearLayout buildControlCard() {
         controlCard = buildCard();
 
-        // Card header: HUD accent bar + title + ? + live status
+        // Card header: WebUI sparkle icon + title + circular ? + live status
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
@@ -901,18 +1060,20 @@ public class MainActivity extends Activity {
         titleLeft.setOrientation(LinearLayout.HORIZONTAL);
         titleLeft.setGravity(Gravity.CENTER_VERTICAL);
 
-        ctlAccentBar = buildHudAccentBar(pal.cyan);
-        titleLeft.addView(ctlAccentBar);
+        ctlTitleIcon = new CardIconView(this, CardIconView.SPARKLE, pal.accent);
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        icLp.rightMargin = dp(8);
+        titleLeft.addView(ctlTitleIcon, icLp);
 
         ctlTitleText = new TextView(this);
         ctlTitleText.setText("动态模式");
         ctlTitleText.setTextColor(pal.ink);
-        ctlTitleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        ctlTitleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f);
         ctlTitleText.setTypeface(Typeface.DEFAULT_BOLD);
         titleLeft.addView(ctlTitleText);
 
         TextView helpBtn = buildHelpBtn(this::showPpsHelp);
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(19), dp(19));
         hLp.leftMargin = dp(8);
         titleLeft.addView(helpBtn, hLp);
 
@@ -921,19 +1082,19 @@ public class MainActivity extends Activity {
         ctlStatusText = new TextView(this);
         ctlStatusText.setText("读取中");
         ctlStatusText.setTextColor(pal.muted);
-        ctlStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        ctlStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         ctlStatusText.setTypeface(Typeface.DEFAULT_BOLD);
         head.addView(ctlStatusText);
         controlCard.addView(head);
 
-        // Unified Engine Switcher: [ 动态模式 | DTBO 模式 ] (STRICTLY GONE when cap_dtbo == 0!)
+        // Unified Engine Switcher aligned with WebUI .modes (STRICTLY GONE when cap_dtbo == 0!)
         engineTabBar = new LinearLayout(this);
         engineTabBar.setOrientation(LinearLayout.HORIZONTAL);
-        engineTabBar.setPadding(dp(3), dp(3), dp(3), dp(3));
-        engineTabBar.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 12, 1));
+        engineTabBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        engineTabBar.setBackground(roundedBox(pal.inset, 15));
         engineTabBar.setVisibility(View.GONE);
         LinearLayout.LayoutParams tabBarLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
         tabBarLp.topMargin = dp(14);
         controlCard.addView(engineTabBar, tabBarLp);
 
@@ -941,7 +1102,7 @@ public class MainActivity extends Activity {
         tabDynDot = tabDynBtn.getChildAt(0);
         tabDynLabel = (TextView) tabDynBtn.getChildAt(1);
         LinearLayout.LayoutParams tdLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        tdLp.rightMargin = dp(3);
+        tdLp.rightMargin = dp(2);
         tabDynBtn.setOnClickListener(v -> switchEngineTab(false));
         engineTabBar.addView(tabDynBtn, tdLp);
 
@@ -949,7 +1110,7 @@ public class MainActivity extends Activity {
         tabDtboDot = tabDtboBtn.getChildAt(0);
         tabDtboLabel = (TextView) tabDtboBtn.getChildAt(1);
         LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        tbLp.leftMargin = dp(3);
+        tbLp.leftMargin = dp(2);
         tabDtboBtn.setOnClickListener(v -> switchEngineTab(true));
         engineTabBar.addView(tabDtboBtn, tbLp);
 
@@ -961,7 +1122,7 @@ public class MainActivity extends Activity {
 
         ctlNotice = new TextView(this);
         ctlNotice.setTextColor(pal.muted);
-        ctlNotice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        ctlNotice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         ctlNotice.setLineSpacing(dp(4), 1.0f);
         ctlNotice.setVisibility(View.GONE);
         LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(
@@ -970,12 +1131,12 @@ public class MainActivity extends Activity {
         dynamicPane.addView(ctlNotice, nLp);
 
         ctlActionBtn = new TextView(this);
-        ctlActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        ctlActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         ctlActionBtn.setTypeface(Typeface.DEFAULT_BOLD);
         ctlActionBtn.setGravity(Gravity.CENTER);
         ctlActionBtn.setVisibility(View.GONE);
         LinearLayout.LayoutParams actBtnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
         actBtnLp.topMargin = dp(12);
         dynamicPane.addView(ctlActionBtn, actBtnLp);
 
@@ -984,7 +1145,7 @@ public class MainActivity extends Activity {
         dynamicPane.addView(ctlBody, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Mode A1: PJX110 Discrete (原厂 / 33W / 55W + flat 3-tier boost)
+        // Mode A1: PJX110 Discrete (原厂 / 33W / 55W + WebUI .boost-group 3-tier boost box)
         discreteGroup = new LinearLayout(this);
         discreteGroup.setOrientation(LinearLayout.VERTICAL);
 
@@ -995,13 +1156,13 @@ public class MainActivity extends Activity {
         drLp.topMargin = dp(14);
         discRow.setLayoutParams(drLp);
 
-        discBtn0 = buildTileBtn("原厂", "", 0, dp(4), 70, () -> {
+        discBtn0 = buildTileBtn("原厂", "", 0, dp(4), 74, () -> {
             if (!busy) runMutation("disable", "", "", "已切换原厂");
         });
-        discBtn33 = buildTileBtn("33W", "11V / 3A", dp(4), dp(4), 70, () -> {
+        discBtn33 = buildTileBtn("33W", "11 V / 3 A", dp(4), dp(4), 74, () -> {
             if (!busy) runMutation("apply", "33", "", "已切换 33W");
         });
-        discBtn55 = buildTileBtn("55W", "11V / 5A", dp(4), 0, 70, () -> {
+        discBtn55 = buildTileBtn("55W", "11 V / 5 A", dp(4), 0, 74, () -> {
             if (!busy) runMutation("apply", "55", "", "已切换 55W");
         });
         discRow.addView(discBtn0.box);
@@ -1009,44 +1170,55 @@ public class MainActivity extends Activity {
         discRow.addView(discBtn55.box);
         discreteGroup.addView(discRow);
 
-        boostDivider = buildHairline(14, 12);
-        discreteGroup.addView(boostDivider);
-
         boost3Section = new LinearLayout(this);
         boost3Section.setOrientation(LinearLayout.VERTICAL);
+        boost3Section.setPadding(dp(12), dp(10), dp(12), dp(12));
+        boost3Section.setBackground(roundedBox(pal.inset, 15));
+        LinearLayout.LayoutParams b3Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        b3Lp.topMargin = dp(12);
+        boost3Section.setLayoutParams(b3Lp);
 
         LinearLayout bHead = new LinearLayout(this);
         bHead.setOrientation(LinearLayout.HORIZONTAL);
         bHead.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView bLabel = new TextView(this);
-        bLabel.setText("充电加速");
-        bLabel.setTextColor(pal.ink);
-        bLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        bLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        bHead.addView(bLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        boost3Icon = new CardIconView(this, CardIconView.FLAME, pal.muted);
+        LinearLayout.LayoutParams fiLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        fiLp.rightMargin = dp(8);
+        bHead.addView(boost3Icon, fiLp);
 
-        boost3Vbat = new TextView(this);
-        boost3Vbat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        boost3Vbat.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        boost3Vbat.setVisibility(View.GONE);
-        bHead.addView(boost3Vbat);
+        boost3Label = new TextView(this);
+        boost3Label.setText("充电加速");
+        boost3Label.setTextColor(pal.ink);
+        boost3Label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        boost3Label.setTypeface(Typeface.DEFAULT_BOLD);
+        bHead.addView(boost3Label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        boost3Badge = new TextView(this);
+        boost3Badge.setText("关闭");
+        boost3Badge.setTextColor(pal.muted);
+        boost3Badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        boost3Badge.setTypeface(Typeface.DEFAULT_BOLD);
+        bHead.addView(boost3Badge);
         boost3Section.addView(bHead);
 
-        LinearLayout bRow = new LinearLayout(this);
-        bRow.setOrientation(LinearLayout.HORIZONTAL);
+        boost3Tray = new LinearLayout(this);
+        boost3Tray.setOrientation(LinearLayout.HORIZONTAL);
+        boost3Tray.setPadding(dp(3), dp(3), dp(3), dp(3));
+        boost3Tray.setBackground(roundedBox(pal.boostTrack, 12));
         LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        brLp.topMargin = dp(10);
-        bRow.setLayoutParams(brLp);
+        brLp.topMargin = dp(8);
+        boost3Tray.setLayoutParams(brLp);
 
-        boost3Btn0 = buildBoost3Btn("关闭", 0, 0, dp(4));
-        boost3Btn1 = buildBoost3Btn("均衡加速", 1, dp(4), dp(4));
-        boost3Btn2 = buildBoost3Btn("极速", 2, dp(4), 0);
-        bRow.addView(boost3Btn0);
-        bRow.addView(boost3Btn1);
-        bRow.addView(boost3Btn2);
-        boost3Section.addView(bRow);
+        boost3Btn0 = buildBoost3Btn("关闭", 0, 0, dp(2));
+        boost3Btn1 = buildBoost3Btn("均衡加速", 1, dp(2), dp(2));
+        boost3Btn2 = buildBoost3Btn("极速", 2, dp(2), 0);
+        boost3Tray.addView(boost3Btn0);
+        boost3Tray.addView(boost3Btn1);
+        boost3Tray.addView(boost3Btn2);
+        boost3Section.addView(boost3Tray);
 
         discreteGroup.addView(boost3Section);
         ctlBody.addView(discreteGroup);
@@ -1062,9 +1234,9 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         srLp.topMargin = dp(14);
         segRow.setLayoutParams(srLp);
-        seg33 = buildTileBtn("33W", "", 0, dp(4), 50, () -> { if (!busy) { userTouchedWatt = true; syncSliderUi(33); } });
-        seg45 = buildTileBtn("45W", "", dp(4), dp(4), 50, () -> { if (!busy) { userTouchedWatt = true; syncSliderUi(45); } });
-        seg55 = buildTileBtn("55W", "", dp(4), 0, 50, () -> { if (!busy) { userTouchedWatt = true; syncSliderUi(55); } });
+        seg33 = buildTileBtn("33W", "", 0, dp(4), 52, () -> { if (!busy) { userTouchedWatt = true; syncSliderUi(33); } });
+        seg45 = buildTileBtn("45W", "", dp(4), dp(4), 52, () -> { if (!busy) { userTouchedWatt = true; syncSliderUi(45); } });
+        seg55 = buildTileBtn("55W", "", dp(4), 0, 52, () -> { if (!busy) { userTouchedWatt = true; syncSliderUi(55); } });
         segRow.addView(seg33.box);
         segRow.addView(seg45.box);
         segRow.addView(seg55.box);
@@ -1086,7 +1258,7 @@ public class MainActivity extends Activity {
 
         sliderReadout = new TextView(this);
         sliderReadout.setText("55 W");
-        sliderReadout.setTextColor(pal.cyan);
+        sliderReadout.setTextColor(pal.accent);
         sliderReadout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         sliderReadout.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         sHead.addView(sliderReadout);
@@ -1109,10 +1281,10 @@ public class MainActivity extends Activity {
         applyBtn = new TextView(this);
         applyBtn.setText("应用设置");
         applyBtn.setTextColor(Color.WHITE);
-        applyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        applyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         applyBtn.setTypeface(Typeface.DEFAULT_BOLD);
         applyBtn.setGravity(Gravity.CENTER);
-        applyBtn.setBackground(gradientStrokeBox(pal.blueStart, pal.blueEnd, pal.blueRim, 12));
+        applyBtn.setBackground(roundedBox(pal.blue, 12));
         applyBtn.setOnClickListener(v -> runMutation("apply", String.valueOf(selectedWatt), "", "已应用 " + selectedWatt + "W"));
         LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
         aLp.rightMargin = dp(5);
@@ -1121,10 +1293,10 @@ public class MainActivity extends Activity {
         disableBtn = new TextView(this);
         disableBtn.setText("还原原厂");
         disableBtn.setTextColor(pal.ink);
-        disableBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        disableBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         disableBtn.setTypeface(Typeface.DEFAULT_BOLD);
         disableBtn.setGravity(Gravity.CENTER);
-        disableBtn.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 12, 1));
+        disableBtn.setBackground(roundedBox(pal.inset, 12));
         disableBtn.setOnClickListener(v -> runMutation("disable", "", "", "已还原原厂"));
         LinearLayout.LayoutParams dsLp = new LinearLayout.LayoutParams(dp(112), dp(44));
         dsLp.leftMargin = dp(5);
@@ -1133,8 +1305,10 @@ public class MainActivity extends Activity {
         sliderGroup.addView(actRow);
         ctlBody.addView(sliderGroup);
 
-        // Switches section
-        switchDivider = buildHairline(14, 6);
+        // Switches section (WebUI .zf-switches)
+        switchDivider = new View(this);
+        switchDivider.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
         ctlBody.addView(switchDivider);
 
         boost2Row = addToggleRow(ctlBody, "充电加速", checked ->
@@ -1154,17 +1328,19 @@ public class MainActivity extends Activity {
         controlCard.addView(dtboPane, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Sub-row: [ 全分区 ] [ 补丁模式 ]  <--->  [ 槽位 B ]
+        // Sub-row: WebUI .modes segmented tray [ 全分区 | 补丁模式 ]  <--->  槽位 B
         LinearLayout dtSubRow = new LinearLayout(this);
         dtSubRow.setOrientation(LinearLayout.HORIZONTAL);
         dtSubRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams dsrLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dsrLp.topMargin = dp(14);
+        dsrLp.topMargin = dp(12);
         dtSubRow.setLayoutParams(dsrLp);
 
         LinearLayout modeChips = new LinearLayout(this);
         modeChips.setOrientation(LinearLayout.HORIZONTAL);
+        modeChips.setPadding(dp(3), dp(3), dp(3), dp(3));
+        modeChips.setBackground(roundedBox(pal.inset, 12));
 
         dtboFullBtn = new TextView(this);
         dtboFullBtn.setText("全分区");
@@ -1174,8 +1350,8 @@ public class MainActivity extends Activity {
         dtboFullBtn.setPadding(dp(12), 0, dp(12), 0);
         dtboFullBtn.setOnClickListener(v -> onDtboFullClicked());
         LinearLayout.LayoutParams dfLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
-        dfLp.rightMargin = dp(6);
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        dfLp.rightMargin = dp(3);
         modeChips.addView(dtboFullBtn, dfLp);
 
         dtboPatchBtn = new TextView(this);
@@ -1186,28 +1362,30 @@ public class MainActivity extends Activity {
         dtboPatchBtn.setPadding(dp(12), 0, dp(12), 0);
         dtboPatchBtn.setOnClickListener(v -> onDtboPatchClicked());
         modeChips.addView(dtboPatchBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
 
-        dtSubRow.addView(modeChips, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dtSubRow.addView(modeChips, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View dtSpacer = new View(this);
+        dtSubRow.addView(dtSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
         dtboSlotBadge = new TextView(this);
         dtboSlotBadge.setText("槽位 —");
         dtboSlotBadge.setTextColor(pal.muted);
-        dtboSlotBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        dtboSlotBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        dtboSlotBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        dtboSlotBadge.setTypeface(Typeface.DEFAULT_BOLD);
         dtboSlotBadge.setGravity(Gravity.CENTER);
-        dtboSlotBadge.setPadding(dp(10), 0, dp(10), 0);
-        dtboSlotBadge.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 8, 1));
         dtSubRow.addView(dtboSlotBadge, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)));
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         dtboPane.addView(dtSubRow);
 
-        // Amber pending reboot banner
+        // Amber pending reboot banner (WebUI boost palette)
         dtboRebootBanner = new LinearLayout(this);
         dtboRebootBanner.setOrientation(LinearLayout.HORIZONTAL);
         dtboRebootBanner.setGravity(Gravity.CENTER_VERTICAL);
         dtboRebootBanner.setPadding(dp(12), dp(10), dp(12), dp(10));
-        dtboRebootBanner.setBackground(roundedStrokeBox(pal.amberBg, pal.amberRimSoft, 12, 1));
+        dtboRebootBanner.setBackground(roundedStrokeBox(pal.boostBg, pal.boostStroke, 14, 1));
         dtboRebootBanner.setVisibility(View.GONE);
         LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1216,7 +1394,7 @@ public class MainActivity extends Activity {
 
         dtboRebootText = new TextView(this);
         dtboRebootText.setText("已写入，重启后生效");
-        dtboRebootText.setTextColor(pal.amber);
+        dtboRebootText.setTextColor(pal.boostInk);
         dtboRebootText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         dtboRebootText.setTypeface(Typeface.DEFAULT_BOLD);
         dtboRebootBanner.addView(dtboRebootText, new LinearLayout.LayoutParams(
@@ -1228,24 +1406,24 @@ public class MainActivity extends Activity {
         dtboRebootBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         dtboRebootBtn.setTypeface(Typeface.DEFAULT_BOLD);
         dtboRebootBtn.setGravity(Gravity.CENTER);
-        dtboRebootBtn.setPadding(dp(10), 0, dp(10), 0);
-        dtboRebootBtn.setBackground(gradientStrokeBox(pal.amberStart, pal.amberEnd, pal.amberRim, 8));
+        dtboRebootBtn.setPadding(dp(12), 0, dp(12), 0);
+        dtboRebootBtn.setBackground(roundedBox(pal.boostSwitch, 9));
         dtboRebootBtn.setOnClickListener(v -> confirmReboot());
         dtboRebootBanner.addView(dtboRebootBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
 
         // DTBO status/error hint text
         dtboHintText = new TextView(this);
         dtboHintText.setTextColor(pal.muted);
-        dtboHintText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        dtboHintText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         dtboHintText.setLineSpacing(dp(4), 1.0f);
         dtboHintText.setVisibility(View.GONE);
         LinearLayout.LayoutParams dhLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dhLp.topMargin = dp(12);
+        dhLp.topMargin = dp(10);
         dtboPane.addView(dtboHintText, dhLp);
 
-        // Verify error recovery row (replaces tiles cleanly — zero duplicate buttons!)
+        // Verify error recovery row (WebUI .secondary buttons)
         dtboErrTools = new LinearLayout(this);
         dtboErrTools.setOrientation(LinearLayout.HORIZONTAL);
         dtboErrTools.setVisibility(View.GONE);
@@ -1257,10 +1435,10 @@ public class MainActivity extends Activity {
         dtboErrVerifyBtn = new TextView(this);
         dtboErrVerifyBtn.setText("重新校验 DTBO");
         dtboErrVerifyBtn.setTextColor(pal.accent);
-        dtboErrVerifyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        dtboErrVerifyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         dtboErrVerifyBtn.setTypeface(Typeface.DEFAULT_BOLD);
         dtboErrVerifyBtn.setGravity(Gravity.CENTER);
-        dtboErrVerifyBtn.setBackground(roundedStrokeBox(pal.tint, pal.tintStroke, 12, 1));
+        dtboErrVerifyBtn.setBackground(roundedBox(pal.tint, 12));
         dtboErrVerifyBtn.setOnClickListener(v -> fetchDtboStatus(false));
         LinearLayout.LayoutParams evLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
         evLp.rightMargin = dp(4);
@@ -1268,11 +1446,11 @@ public class MainActivity extends Activity {
 
         dtboErrRescueBtn = new TextView(this);
         dtboErrRescueBtn.setText("启动失败恢复");
-        dtboErrRescueBtn.setTextColor(pal.muted);
-        dtboErrRescueBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        dtboErrRescueBtn.setTextColor(pal.accent);
+        dtboErrRescueBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         dtboErrRescueBtn.setTypeface(Typeface.DEFAULT_BOLD);
         dtboErrRescueBtn.setGravity(Gravity.CENTER);
-        dtboErrRescueBtn.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 12, 1));
+        dtboErrRescueBtn.setBackground(roundedBox(pal.tint, 12));
         dtboErrRescueBtn.setOnClickListener(v -> showRescueDialog());
         LinearLayout.LayoutParams erLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
         erLp.leftMargin = dp(4);
@@ -1291,40 +1469,42 @@ public class MainActivity extends Activity {
         dttLp.topMargin = dp(14);
         dtTiles.setLayoutParams(dttLp);
 
-        dtboBtn0 = buildTileBtn("原厂", "", 0, dp(4), 70, () -> confirmDtboProfile("stock"));
-        dtboBtn33 = buildTileBtn("33W", "11V / 3A", dp(4), dp(4), 70, () -> confirmDtboProfile("pps33"));
-        dtboBtn55 = buildTileBtn("55W", "11V / 5A", dp(4), 0, 70, () -> confirmDtboProfile("pps55"));
+        dtboBtn0 = buildTileBtn("原厂", "", 0, dp(4), 74, () -> confirmDtboProfile("stock"));
+        dtboBtn33 = buildTileBtn("33W", "11 V / 3 A", dp(4), dp(4), 74, () -> confirmDtboProfile("pps33"));
+        dtboBtn55 = buildTileBtn("55W", "11 V / 5 A", dp(4), 0, 74, () -> confirmDtboProfile("pps55"));
         dtTiles.addView(dtboBtn0.box);
         dtTiles.addView(dtboBtn33.box);
         dtTiles.addView(dtboBtn55.box);
         dtboNormalWrap.addView(dtTiles);
 
-        dtboNormalWrap.addView(buildHairline(14, 12));
-
         LinearLayout dtFoot = new LinearLayout(this);
         dtFoot.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams dtfLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dtfLp.topMargin = dp(12);
+        dtFoot.setLayoutParams(dtfLp);
 
         dtboVerifyBtn = new TextView(this);
         dtboVerifyBtn.setText("校验 DTBO");
-        dtboVerifyBtn.setTextColor(pal.muted);
-        dtboVerifyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        dtboVerifyBtn.setTextColor(pal.accent);
+        dtboVerifyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         dtboVerifyBtn.setTypeface(Typeface.DEFAULT_BOLD);
         dtboVerifyBtn.setGravity(Gravity.CENTER);
-        dtboVerifyBtn.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 10, 1));
+        dtboVerifyBtn.setBackground(roundedBox(pal.tint, 12));
         dtboVerifyBtn.setOnClickListener(v -> fetchDtboStatus(false));
-        LinearLayout.LayoutParams dvLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        LinearLayout.LayoutParams dvLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
         dvLp.rightMargin = dp(4);
         dtFoot.addView(dtboVerifyBtn, dvLp);
 
         dtboRescueBtn = new TextView(this);
         dtboRescueBtn.setText("启动失败恢复");
-        dtboRescueBtn.setTextColor(pal.muted);
-        dtboRescueBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        dtboRescueBtn.setTextColor(pal.accent);
+        dtboRescueBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         dtboRescueBtn.setTypeface(Typeface.DEFAULT_BOLD);
         dtboRescueBtn.setGravity(Gravity.CENTER);
-        dtboRescueBtn.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 10, 1));
+        dtboRescueBtn.setBackground(roundedBox(pal.tint, 12));
         dtboRescueBtn.setOnClickListener(v -> showRescueDialog());
-        LinearLayout.LayoutParams drsLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        LinearLayout.LayoutParams drsLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
         drsLp.leftMargin = dp(4);
         dtFoot.addView(dtboRescueBtn, drsLp);
 
@@ -1372,10 +1552,8 @@ public class MainActivity extends Activity {
     }
 
     private void stylePrecisionSlider(SeekBar sb) {
-        GradientDrawable trackBg = roundedStrokeBox(pal.inset, pal.insetStroke, 3, 1);
-        GradientDrawable trackFg = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT, new int[]{pal.blueStart, pal.cyan});
-        trackFg.setCornerRadius(dp(3));
+        GradientDrawable trackBg = roundedBox(pal.inset, 3);
+        GradientDrawable trackFg = roundedBox(pal.blue, 3);
         ClipDrawable clip = new ClipDrawable(trackFg, Gravity.START, ClipDrawable.HORIZONTAL);
         LayerDrawable ld = new LayerDrawable(new android.graphics.drawable.Drawable[]{trackBg, clip});
         ld.setId(0, android.R.id.background);
@@ -1383,11 +1561,10 @@ public class MainActivity extends Activity {
         sb.setProgressDrawable(ld);
 
         GradientDrawable thumb = new GradientDrawable();
-        thumb.setShape(GradientDrawable.RECTANGLE);
-        thumb.setSize(dp(12), dp(18));
+        thumb.setShape(GradientDrawable.OVAL);
+        thumb.setSize(dp(18), dp(18));
         thumb.setColor(Color.WHITE);
-        thumb.setStroke(dp(2), pal.blue);
-        thumb.setCornerRadius(dp(4));
+        thumb.setStroke(dp(2.5f), pal.blue);
         sb.setThumb(thumb);
         sb.setSplitTrack(false);
     }
@@ -1400,25 +1577,27 @@ public class MainActivity extends Activity {
         head.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hLp.bottomMargin = dp(4);
+        hLp.bottomMargin = dp(6);
         head.setLayoutParams(hLp);
 
         LinearLayout titleLeft = new LinearLayout(this);
         titleLeft.setOrientation(LinearLayout.HORIZONTAL);
         titleLeft.setGravity(Gravity.CENTER_VERTICAL);
 
-        ufcsAccentBar = buildHudAccentBar(pal.muted);
-        titleLeft.addView(ufcsAccentBar);
+        ufcsTitleIcon = new CardIconView(this, CardIconView.PLUG, pal.accent);
+        LinearLayout.LayoutParams uiLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        uiLp.rightMargin = dp(8);
+        titleLeft.addView(ufcsTitleIcon, uiLp);
 
         TextView title = new TextView(this);
         title.setText("UFCS 协议");
         title.setTextColor(pal.ink);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         titleLeft.addView(title);
 
         TextView helpBtn = buildHelpBtn(this::showUfcsHelp);
-        LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(dp(19), dp(19));
         hbLp.leftMargin = dp(8);
         titleLeft.addView(helpBtn, hbLp);
 
@@ -1427,7 +1606,7 @@ public class MainActivity extends Activity {
         ufcsStatusText = new TextView(this);
         ufcsStatusText.setText("默认");
         ufcsStatusText.setTextColor(pal.muted);
-        ufcsStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        ufcsStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         ufcsStatusText.setTypeface(Typeface.DEFAULT_BOLD);
         head.addView(ufcsStatusText);
         ufcsCard.addView(head);
@@ -1448,7 +1627,7 @@ public class MainActivity extends Activity {
 
     private LinearLayout buildDetailsCard() {
         detailsCard = buildCard();
-        detailsCard.setPadding(dp(18), dp(14), dp(18), dp(14));
+        detailsCard.setPadding(dp(18), dp(15), dp(18), dp(15));
 
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
@@ -1463,7 +1642,11 @@ public class MainActivity extends Activity {
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.HORIZONTAL);
         left.setGravity(Gravity.CENTER_VERTICAL);
-        left.addView(buildHudAccentBar(pal.accent));
+
+        CardIconView statsIcon = new CardIconView(this, CardIconView.STATS, pal.muted);
+        LinearLayout.LayoutParams siLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        siLp.rightMargin = dp(10);
+        left.addView(statsIcon, siLp);
 
         TextView title = new TextView(this);
         title.setText("状态详情");
@@ -1473,14 +1656,67 @@ public class MainActivity extends Activity {
         left.addView(title);
         hdr.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        detailsUpdateBadge = new LinearLayout(this);
+        detailsUpdateBadge.setOrientation(LinearLayout.HORIZONTAL);
+        detailsUpdateBadge.setGravity(Gravity.CENTER_VERTICAL);
+        detailsUpdateBadge.setVisibility(View.GONE);
+        detailsUpdateBadge.setOnClickListener(v -> {
+            if (availableUpdate != null) {
+                showUpdateDialog(availableUpdate, false);
+            }
+        });
+        View uDot = new View(this);
+        GradientDrawable uDotBg = new GradientDrawable();
+        uDotBg.setShape(GradientDrawable.OVAL);
+        uDotBg.setColor(pal.blue);
+        uDot.setBackground(uDotBg);
+        LinearLayout.LayoutParams udLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+        udLp.rightMargin = dp(5);
+        detailsUpdateBadge.addView(uDot, udLp);
+
+        detailsUpdateBadgeText = new TextView(this);
+        detailsUpdateBadgeText.setTextColor(pal.accent);
+        detailsUpdateBadgeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        detailsUpdateBadgeText.setTypeface(Typeface.DEFAULT_BOLD);
+        detailsUpdateBadge.addView(detailsUpdateBadgeText);
+
+        LinearLayout.LayoutParams ubLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ubLp.rightMargin = dp(8);
+        hdr.addView(detailsUpdateBadge, ubLp);
+
         detailsChevron = new ChevronIconView(this, pal.muted);
         hdr.addView(detailsChevron, new LinearLayout.LayoutParams(dp(18), dp(18)));
         detailsCard.addView(hdr);
 
         detailsBody = new LinearLayout(this);
         detailsBody.setOrientation(LinearLayout.VERTICAL);
-        detailsBody.addView(buildHairline(10, 8));
+        detailsBody.addView(buildHairline(10, 6));
 
+        keepAliveRow = addToggleRow(detailsBody, "后台保活记录", checked -> {
+            if (checked && Build.VERSION.SDK_INT >= 33) {
+                if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 201);
+                }
+            }
+            ChargeMonitorService.setEnabled(this, checked);
+            keepAliveRow.toggle.setChecked(checked);
+            if (checked && !ChargeMonitorService.isBatteryOptimizationIgnored(this)) {
+                ChargeMonitorService.requestIgnoreBatteryOptimization(this);
+            }
+            showFloatingToast("ok", checked ? "已开启后台保活记录" : "已关闭后台保活");
+        });
+        keepAliveRow.toggle.setChecked(ChargeMonitorService.isEnabled(this));
+        detailsBody.addView(buildHairline(4, 6));
+
+        kvAppVersion = addKvRow(detailsBody, "应用版本");
+        kvAppVersion.row.setOnClickListener(v -> {
+            if (availableUpdate != null) {
+                showUpdateDialog(availableUpdate, false);
+            } else {
+                checkForUpdates(true);
+            }
+        });
         kvDeviceKernel = addKvRow(detailsBody, "设备 / 固件");
         kvModule = addKvRow(detailsBody, "内核模块");
         kvDtboFamily = addKvRow(detailsBody, "DTBO 固件 / 槽位");
@@ -1497,7 +1733,7 @@ public class MainActivity extends Activity {
         tools.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tLp.topMargin = dp(10);
+        tLp.topMargin = dp(12);
         tools.setLayoutParams(tLp);
 
         toggleLogBtn = new TextView(this);
@@ -1506,14 +1742,14 @@ public class MainActivity extends Activity {
         toggleLogBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         toggleLogBtn.setTypeface(Typeface.DEFAULT_BOLD);
         toggleLogBtn.setGravity(Gravity.CENTER);
-        toggleLogBtn.setBackground(roundedStrokeBox(pal.tint, pal.tintStroke, 11, 1));
+        toggleLogBtn.setBackground(roundedBox(pal.tint, 12));
         toggleLogBtn.setOnClickListener(v -> {
             logsVisible = !logsVisible;
             toggleLogBtn.setText(logsVisible ? "收起日志" : "运行日志");
             logScroll.setVisibility(logsVisible ? View.VISIBLE : View.GONE);
             if (logsVisible) fetchLogs();
         });
-        LinearLayout.LayoutParams lbLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        LinearLayout.LayoutParams lbLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
         lbLp.rightMargin = dp(4);
         tools.addView(toggleLogBtn, lbLp);
 
@@ -1523,16 +1759,35 @@ public class MainActivity extends Activity {
         copyLogBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         copyLogBtn.setTypeface(Typeface.DEFAULT_BOLD);
         copyLogBtn.setGravity(Gravity.CENTER);
-        copyLogBtn.setBackground(roundedStrokeBox(pal.tint, pal.tintStroke, 11, 1));
+        copyLogBtn.setBackground(roundedBox(pal.tint, 12));
         copyLogBtn.setOnClickListener(v -> copyLogs());
-        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
         cbLp.leftMargin = dp(4);
+        cbLp.rightMargin = dp(4);
         tools.addView(copyLogBtn, cbLp);
+
+        checkUpdateBtn = new TextView(this);
+        checkUpdateBtn.setText("检查更新");
+        checkUpdateBtn.setTextColor(pal.accent);
+        checkUpdateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        checkUpdateBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        checkUpdateBtn.setGravity(Gravity.CENTER);
+        checkUpdateBtn.setBackground(roundedBox(pal.tint, 12));
+        checkUpdateBtn.setOnClickListener(v -> {
+            if (availableUpdate != null) {
+                showUpdateDialog(availableUpdate, false);
+            } else {
+                checkForUpdates(true);
+            }
+        });
+        LinearLayout.LayoutParams cuLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        cuLp.leftMargin = dp(4);
+        tools.addView(checkUpdateBtn, cuLp);
 
         detailsBody.addView(tools);
 
         logScroll = new ScrollView(this);
-        logScroll.setBackground(roundedStrokeBox(pal.logBg, pal.line, 12, 1));
+        logScroll.setBackground(roundedBox(pal.logBg, 12));
         logScroll.setPadding(dp(12), dp(10), dp(12), dp(10));
         logScroll.setVisibility(logsVisible ? View.VISIBLE : View.GONE);
         logScroll.setOnTouchListener((v, ev) -> {
@@ -1541,7 +1796,7 @@ public class MainActivity extends Activity {
         });
 
         logOutput = new TextView(this);
-        logOutput.setText(lastLogs.isEmpty() ? "点击「运行日志」读取内核与控制记录…" : lastLogs);
+        logOutput.setText(lastLogs.isEmpty() ? "点击「运行日志」读取…" : lastLogs);
         logOutput.setTextColor(pal.muted);
         logOutput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         logOutput.setTypeface(Typeface.MONOSPACE);
@@ -1555,7 +1810,141 @@ public class MainActivity extends Activity {
         detailsBody.addView(logScroll, lsLp);
 
         detailsCard.addView(detailsBody);
+        renderUpdateState();
         return detailsCard;
+    }
+
+    private String resolveAppVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && pi.versionName != null && !pi.versionName.trim().isEmpty()) {
+                return pi.versionName.trim();
+            }
+        } catch (Exception ignored) {}
+        return "1.2.0";
+    }
+
+    private void renderUpdateState() {
+        String curTag = UpdateChecker.normalizeDisplayTag(appVersionName);
+        if (kvAppVersion != null) {
+            if (availableUpdate != null && availableUpdate.hasUpdate) {
+                kvAppVersion.set(curTag + " → " + availableUpdate.latestTag, true);
+                kvAppVersion.value.setTextColor(pal.accent);
+            } else {
+                kvAppVersion.set(curTag, true);
+                kvAppVersion.value.setTextColor(pal.ink);
+            }
+        }
+        if (detailsUpdateBadge != null && detailsUpdateBadgeText != null) {
+            if (availableUpdate != null && availableUpdate.hasUpdate) {
+                detailsUpdateBadgeText.setText("有新版 " + availableUpdate.latestTag);
+                detailsUpdateBadge.setVisibility(View.VISIBLE);
+            } else {
+                detailsUpdateBadge.setVisibility(View.GONE);
+            }
+        }
+        if (checkUpdateBtn != null) {
+            checkUpdateBtn.setEnabled(!updateChecking);
+            checkUpdateBtn.setAlpha(updateChecking ? 0.55f : 1.0f);
+            if (updateChecking) {
+                checkUpdateBtn.setText("检查中…");
+                checkUpdateBtn.setTextColor(pal.accent);
+                checkUpdateBtn.setBackground(roundedBox(pal.tint, 12));
+            } else if (availableUpdate != null && availableUpdate.hasUpdate) {
+                checkUpdateBtn.setText("更新版本");
+                checkUpdateBtn.setTextColor(Color.WHITE);
+                checkUpdateBtn.setBackground(roundedBox(pal.blue, 12));
+            } else {
+                checkUpdateBtn.setText("检查更新");
+                checkUpdateBtn.setTextColor(pal.accent);
+                checkUpdateBtn.setBackground(roundedBox(pal.tint, 12));
+            }
+        }
+    }
+
+    private void checkForUpdates(boolean manual) {
+        if (updateChecking || updateExecutor == null) return;
+        updateChecking = true;
+        if (manual) {
+            renderUpdateState();
+        }
+        final String curVer = appVersionName;
+        updateExecutor.execute(() -> {
+            UpdateChecker.CheckResult res = UpdateChecker.checkLatest(curVer);
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                updateChecking = false;
+                if (!res.ok) {
+                    renderUpdateState();
+                    if (manual) {
+                        showFloatingToast("err", "检查更新失败，请检查网络");
+                    }
+                    return;
+                }
+                if (res.hasUpdate) {
+                    availableUpdate = res;
+                    renderUpdateState();
+                    if (manual) {
+                        showUpdateDialog(res, false);
+                    } else if (!startupUpdatePrompted) {
+                        SharedPreferences sp = getSharedPreferences(PREF_UPDATE, MODE_PRIVATE);
+                        String ignoredTag = sp.getString(KEY_IGNORED_TAG, "");
+                        if (!res.latestTag.equals(ignoredTag)) {
+                            startupUpdatePrompted = true;
+                            showUpdateDialog(res, true);
+                        }
+                    }
+                } else {
+                    availableUpdate = null;
+                    renderUpdateState();
+                    if (manual) {
+                        showFloatingToast("ok", "已是最新版本 (" + res.currentVersion + ")");
+                    }
+                }
+            });
+        });
+    }
+
+    private void showUpdateDialog(UpdateChecker.CheckResult info, boolean allowIgnore) {
+        if (info == null || isFinishing() || isDestroyed()) return;
+        StringBuilder msg = new StringBuilder();
+        msg.append("当前版本：").append(info.currentVersion).append('\n');
+        msg.append("最新版本：").append(info.latestTag);
+        if (info.notes != null && !info.notes.isEmpty()) {
+            msg.append("\n\n").append(info.notes);
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("发现新版本 " + info.latestTag)
+                .setMessage(msg.toString())
+                .setNegativeButton("稍后", null)
+                .setPositiveButton("前往下载", (d, w) -> openReleaseUrl(info.htmlUrl));
+        if (allowIgnore) {
+            b.setNeutralButton("忽略此版本", (d, w) -> {
+                getSharedPreferences(PREF_UPDATE, MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_IGNORED_TAG, info.latestTag)
+                        .apply();
+                showFloatingToast("ok", "已忽略 " + info.latestTag + " 启动提醒");
+            });
+        }
+        b.show();
+    }
+
+    private void openReleaseUrl(String url) {
+        String target = (url != null && !url.isEmpty()) ? url : UpdateChecker.RELEASES_PAGE;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(target));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("OnePPS Release", target));
+                showFloatingToast("warn", "未找到浏览器，已复制下载链接");
+            } else {
+                showFloatingToast("err", "无法打开浏览器");
+            }
+        }
     }
 
     private void applyDetailsVisibility() {
@@ -1599,7 +1988,7 @@ public class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
-        box.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, heightDp >= 60 ? 14 : 12, 1));
+        box.setBackground(roundedBox(pal.inset, 15));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(heightDp), 1f);
         lp.leftMargin = leftM;
         lp.rightMargin = rightM;
@@ -1608,8 +1997,8 @@ public class MainActivity extends Activity {
         TextView tvT = new TextView(this);
         tvT.setText(title);
         tvT.setTextColor(pal.ink);
-        tvT.setTextSize(TypedValue.COMPLEX_UNIT_SP, heightDp >= 60 ? 18.5f : 16.5f);
-        tvT.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvT.setTextSize(TypedValue.COMPLEX_UNIT_SP, heightDp >= 60 ? 20 : 17);
+        tvT.setTypeface(Typeface.DEFAULT_BOLD);
         tvT.setGravity(Gravity.CENTER);
         box.addView(tvT);
 
@@ -1618,34 +2007,27 @@ public class MainActivity extends Activity {
             tvS = new TextView(this);
             tvS.setText(sub);
             tvS.setTextColor(pal.muted);
-            tvS.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            tvS.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             tvS.setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sLp.topMargin = dp(2);
+            sLp.topMargin = dp(3);
             box.addView(tvS, sLp);
         }
 
-        View bar = new View(this);
-        bar.setBackground(roundedBox(pal.meterMint, 2));
-        bar.setVisibility(View.GONE);
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(22), dp(2.5f));
-        bLp.topMargin = dp(4);
-        box.addView(bar, bLp);
-
         box.setOnClickListener(v -> onClick.run());
-        return new TileBtn(box, tvT, tvS, bar, heightDp >= 60 ? 14 : 12);
+        return new TileBtn(box, tvT, tvS, 15);
     }
 
     private TextView buildBoost3Btn(String label, int level, int leftM, int rightM) {
         TextView b = new TextView(this);
         b.setText(label);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setGravity(Gravity.CENTER);
         b.setTextColor(pal.muted);
-        b.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 11, 1));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        b.setBackground(null);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), 1f);
         lp.leftMargin = leftM;
         lp.rightMargin = rightM;
         b.setLayoutParams(lp);
@@ -1661,20 +2043,19 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinimumHeight(dp(42));
+        row.setMinimumHeight(dp(44));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(4);
+        lp.topMargin = dp(2);
         row.setLayoutParams(lp);
 
         TextView label = new TextView(this);
         label.setText(title);
         label.setTextColor(pal.ink);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-        label.setTypeface(Typeface.DEFAULT_BOLD);
         row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        NativeSwitch sw = new NativeSwitch(this, pal, dp(44), dp(25), dp(17), dp(3));
+        NativeSwitch sw = new NativeSwitch(this, pal, dp(46), dp(27), dp(21), dp(3));
         View.OnClickListener toggleAction = v -> {
             if (busy || dtboBusy || !sw.isEnabled()) return;
             boolean next = !sw.isChecked();
@@ -1686,7 +2067,7 @@ public class MainActivity extends Activity {
         row.addView(sw);
 
         parent.addView(row);
-        return new ToggleRow(row, label, sw);
+        return new ToggleRow(row, label, sw, pal);
     }
 
     private void syncSliderUi(int w) {
@@ -1705,36 +2086,40 @@ public class MainActivity extends Activity {
     private void styleTile(TileBtn btn, boolean active, boolean clickable) {
         if (btn == null) return;
         btn.box.setEnabled(clickable);
-        btn.box.setAlpha((active || clickable) ? 1.0f : 0.42f);
+        btn.box.setAlpha((active || clickable) ? 1.0f : 0.48f);
         if (active) {
-            btn.box.setBackground(gradientStrokeBox(pal.blueStart, pal.blueEnd, pal.blueRim, btn.radiusDp));
+            btn.box.setBackground(roundedBox(pal.blue, btn.radiusDp));
             btn.title.setTextColor(Color.WHITE);
-            if (btn.sub != null) btn.sub.setTextColor(Color.parseColor("#CBE2FF"));
-            btn.indicator.setVisibility(View.VISIBLE);
+            if (btn.sub != null) btn.sub.setTextColor(Color.parseColor("#E6EDFF"));
         } else {
-            btn.box.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, btn.radiusDp, 1));
+            btn.box.setBackground(roundedBox(pal.inset, btn.radiusDp));
             btn.title.setTextColor(pal.ink);
             if (btn.sub != null) btn.sub.setTextColor(pal.muted);
-            btn.indicator.setVisibility(View.GONE);
         }
     }
 
     private void styleBoost3(TextView btn, boolean active, int level, boolean clickable) {
         if (btn == null) return;
         btn.setEnabled(clickable);
-        btn.setAlpha((active || clickable) ? 1.0f : 0.42f);
+        btn.setAlpha((active || clickable) ? 1.0f : 0.48f);
         if (active) {
             if (level == 2) {
-                btn.setBackground(gradientStrokeBox(pal.turboStart, pal.turboEnd, pal.turboRim, 11));
+                btn.setBackground(roundedBox(pal.turboAccent, 9));
+                btn.setTextColor(Color.WHITE);
+                btn.setElevation(0f);
             } else if (level == 1) {
-                btn.setBackground(gradientStrokeBox(pal.amberStart, pal.amberEnd, pal.amberRim, 11));
+                btn.setBackground(roundedBox(pal.boostSwitch, 9));
+                btn.setTextColor(Color.WHITE);
+                btn.setElevation(0f);
             } else {
-                btn.setBackground(gradientStrokeBox(pal.blueStart, pal.blueEnd, pal.blueRim, 11));
+                btn.setBackground(roundedBox(pal.card, 9));
+                btn.setTextColor(pal.ink);
+                btn.setElevation(dp(1.5f));
             }
-            btn.setTextColor(Color.WHITE);
         } else {
-            btn.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 11, 1));
+            btn.setBackground(null);
             btn.setTextColor(pal.muted);
+            btn.setElevation(0f);
         }
     }
 
@@ -2026,6 +2411,10 @@ public class MainActivity extends Activity {
         return "未知";
     }
 
+    static String formatProtocolLabelPublic(Map<String, String> d, boolean charging) {
+        return formatProtocolLabel(d, charging);
+    }
+
     private static String formatProtocolLabel(Map<String, String> d, boolean charging) {
         int pps = parseIntOr(d.get("ppschg_ing"), 0);
         if (pps == 1 || pps == 2) return "PPS 快充";
@@ -2060,7 +2449,7 @@ public class MainActivity extends Activity {
         connectedWrap.setVisibility(View.GONE);
         disconnectedCard.setVisibility(View.VISIBLE);
         if (!silent) {
-            showFloatingToast("err", "请刷入 KSU 模块免 Root 联动，或授予 Root 权限");
+            showFloatingToast("err", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
         }
     }
 
@@ -2086,17 +2475,19 @@ public class MainActivity extends Activity {
 
     private void styleEngineTab(LinearLayout btn, View dot, TextView label, boolean selected, boolean live) {
         if (selected) {
-            btn.setBackground(gradientStrokeBox(pal.blueStart, pal.blueEnd, pal.blueRim, 9));
-            label.setTextColor(Color.WHITE);
+            btn.setBackground(roundedBox(pal.card, 11));
+            btn.setElevation(dp(1.5f));
+            label.setTextColor(pal.accent);
         } else {
             btn.setBackground(null);
+            btn.setElevation(0f);
             label.setTextColor(pal.muted);
         }
         dot.setVisibility(live ? View.VISIBLE : View.GONE);
         if (live) {
             GradientDrawable dBg = new GradientDrawable();
             dBg.setShape(GradientDrawable.OVAL);
-            dBg.setColor(selected ? pal.meterMint : pal.green);
+            dBg.setColor(pal.green);
             dot.setBackground(dBg);
         }
     }
@@ -2106,9 +2497,9 @@ public class MainActivity extends Activity {
         boolean locked = busy || dtboBusy;
 
         if (dtboBusy) {
-            ctlAccentBar.setBackground(roundedBox(pal.cyan, 2));
+            ctlTitleIcon.setColor(pal.accent);
             ctlStatusText.setText("校验中…");
-            ctlStatusText.setTextColor(pal.cyan);
+            ctlStatusText.setTextColor(pal.accent);
             dtboHintText.setText(isEmpty(dtboPhase) ? "正在校验 DTBO…" : dtboPhase);
             dtboHintText.setTextColor(pal.muted);
             dtboHintText.setVisibility(View.VISIBLE);
@@ -2121,7 +2512,7 @@ public class MainActivity extends Activity {
         }
 
         if (!isEmpty(dtboReadError) || lastDtboState == null) {
-            ctlAccentBar.setBackground(roundedBox(pal.amber, 2));
+            ctlTitleIcon.setColor(pal.amber);
             ctlStatusText.setText("校验失败");
             ctlStatusText.setTextColor(pal.amber);
             dtboSlotBadge.setText("不可写入");
@@ -2147,7 +2538,7 @@ public class MainActivity extends Activity {
         styleDtboModeChip(dtboPatchBtn, patchSelected, !locked && (st.canEnable || st.canRecheck));
 
         if (dtboNeedsReboot) {
-            ctlAccentBar.setBackground(roundedBox(pal.amber, 2));
+            ctlTitleIcon.setColor(pal.amber);
             ctlStatusText.setText("待重启生效");
             ctlStatusText.setTextColor(pal.amber);
             dtboRebootText.setText(isEmpty(dtboPendingTargetLabel) ? "已写入，重启后生效" : dtboPendingTargetLabel);
@@ -2155,15 +2546,15 @@ public class MainActivity extends Activity {
         } else {
             dtboRebootBanner.setVisibility(View.GONE);
             if (!st.valid || "error".equals(st.mode)) {
-                ctlAccentBar.setBackground(roundedBox(pal.amber, 2));
+                ctlTitleIcon.setColor(pal.amber);
                 ctlStatusText.setText("校验异常");
                 ctlStatusText.setTextColor(pal.amber);
             } else if ("pps55".equals(st.profile) || "pps33".equals(st.profile)) {
-                ctlAccentBar.setBackground(roundedBox(pal.cyan, 2));
+                ctlTitleIcon.setColor(pal.accent);
                 ctlStatusText.setText("DTBO " + dtboProfileLabel(st.profile));
                 ctlStatusText.setTextColor(pal.green);
             } else {
-                ctlAccentBar.setBackground(roundedBox(pal.cyan, 2));
+                ctlTitleIcon.setColor(pal.accent);
                 ctlStatusText.setText("原厂 DTBO");
                 ctlStatusText.setTextColor(pal.muted);
             }
@@ -2193,17 +2584,19 @@ public class MainActivity extends Activity {
         styleTile(dtboBtn33, "pps33".equals(st.profile), !locked && st.canProfile("pps33"));
         styleTile(dtboBtn55, "pps55".equals(st.profile), !locked && st.canProfile("pps55"));
         dtboVerifyBtn.setEnabled(!locked);
-        dtboVerifyBtn.setAlpha(locked ? 0.5f : 1.0f);
+        dtboVerifyBtn.setAlpha(locked ? 0.48f : 1.0f);
     }
 
     private void styleDtboModeChip(TextView chip, boolean selected, boolean clickable) {
         chip.setEnabled(clickable);
-        chip.setAlpha((selected || clickable) ? 1.0f : 0.45f);
+        chip.setAlpha((selected || clickable) ? 1.0f : 0.48f);
         if (selected) {
-            chip.setBackground(roundedStrokeBox(pal.tint, pal.blueRim, 9, 1));
+            chip.setBackground(roundedBox(pal.card, 9));
+            chip.setElevation(dp(1.5f));
             chip.setTextColor(pal.accent);
         } else {
-            chip.setBackground(roundedStrokeBox(pal.inset, pal.insetStroke, 9, 1));
+            chip.setBackground(null);
+            chip.setElevation(0f);
             chip.setTextColor(pal.muted);
         }
     }
@@ -2271,7 +2664,7 @@ public class MainActivity extends Activity {
         GradientDrawable dotBg = new GradientDrawable();
         dotBg.setShape(GradientDrawable.OVAL);
         if (viaDaemon) {
-            channelTag.setText("KSU 免 Root");
+            channelTag.setText("KSU 联动");
             dotBg.setColor(Color.parseColor("#5CF2C8"));
         } else if ("ksu_linked".equals(runMode)) {
             channelTag.setText("KSU 联动");
@@ -2314,9 +2707,12 @@ public class MainActivity extends Activity {
         boolean charging = statusCharging || (!Double.isNaN(battMa) && battMa < -50) || (!Double.isNaN(usbV) && usbV > 4.0);
         String protoLabel = formatProtocolLabel(d, charging);
         String stateWord = statusFull ? "已充满" : (charging ? "充电中" : "放电中");
-        meterStatusBar.setBackground(roundedBox(charging ? Color.parseColor("#5CF2C8") : Color.parseColor("#80BEDCFF"), 2));
-        meterStatusText.setText(stateWord + " · " + protoLabel);
-        meterStatusText.setTextColor(charging ? pal.meterMint : pal.meterSubtle);
+        GradientDrawable stDot = new GradientDrawable();
+        stDot.setShape(GradientDrawable.OVAL);
+        stDot.setColor(charging ? pal.meterMint : Color.parseColor("#D5E0FF"));
+        meterStatusBar.setBackground(stDot);
+        meterStatusText.setText(stateWord + " / " + protoLabel);
+        meterStatusText.setTextColor(Color.WHITE);
 
         double pW = Double.NaN;
         if (!Double.isNaN(displayBattV) && !Double.isNaN(battMa)) {
@@ -2343,29 +2739,36 @@ public class MainActivity extends Activity {
         meterSocVal.setText(socInt >= 0 ? (socInt + "%") : "--%");
         meterSocMatrix.update(socInt, charging);
 
-        // Compute dynamic scale cap for the power telemetry beam
-        int railCap = 55;
-        if (!capPps) {
-            railCap = (!Double.isNaN(pW) && pW > 65.0) ? 100 : 65;
-        } else if (loaded && activeW > 0) {
-            railCap = activeW;
-        } else if (dtboActive && lastDtboState != null && "pps33".equals(lastDtboState.profile)) {
-            railCap = 33;
-        }
-        if (!Double.isNaN(pW) && pW > railCap) {
-            railCap = Math.max(railCap, (int) Math.ceil(pW / 10.0) * 10);
-        }
-        meterPowerRail.update(Double.isNaN(pW) ? 0.0 : pW, railCap, charging);
-
         double t10 = parseDoubleOrNaN(d.get("temp_x10"));
         meterTempVal.setText(!Double.isNaN(t10) ? String.format(Locale.US, "%.1f °C", t10 / 10.0) : "—");
         meterVoltVal.setText(!Double.isNaN(displayBattV) ? String.format(Locale.US, "%.3f V", displayBattV) : "—");
+        renderDualCellStatus(hasDualCell, c1, c2, battV);
+        double signedCurrentA = Double.NaN;
         if (!Double.isNaN(battMa)) {
             boolean isIn = statusCharging || battMa < 0;
             String sign = isIn ? "+" : "-";
+            signedCurrentA = (isIn ? 1.0 : -1.0) * (Math.abs(battMa) / 1000.0);
             meterCurrVal.setText(String.format(Locale.US, "%s%.3f A", sign, Math.abs(battMa) / 1000.0));
         } else {
             meterCurrVal.setText("—");
+        }
+
+        double usbVSample = (!Double.isNaN(usbV) && usbV > 3.5) ? usbV : Double.NaN;
+        double usbPSample = (!Double.isNaN(usbVSample) && !Double.isNaN(usbA) && usbA > 0.01)
+                ? (usbVSample * usbA) : Double.NaN;
+        double cellVSample = (!Double.isNaN(c1) && !Double.isNaN(c2))
+                ? ((c1 + c2) * 0.5)
+                : ((!Double.isNaN(displayBattV) && capDualCell && displayBattV > 5.5) ? (displayBattV * 0.5) : displayBattV);
+        double tempC = !Double.isNaN(t10) ? t10 / 10.0 : Double.NaN;
+        String activeProfileTag = (loaded && activeW > 0)
+                ? (activeW + "W" + (activeBoost == 2 ? " 极速" : (activeBoost == 1 ? " 均衡" : "")))
+                : "";
+        if (scopeStore != null) {
+            scopeStore.recordSample(System.currentTimeMillis(), signedCurrentA, pW, displayBattV, usbVSample,
+                    tempC, socInt, charging, protoLabel, activeProfileTag, usbPSample, cellVSample);
+        }
+        if (telemetryScope != null) {
+            telemetryScope.refreshFromStore();
         }
 
         // 3. Unified PPS Mode Card (hidden completely on generic devices!)
@@ -2385,7 +2788,7 @@ public class MainActivity extends Activity {
             } else {
                 boolean canControlPps = koOk && !dtboActive;
                 if (dtboActive) {
-                    ctlAccentBar.setBackground(roundedBox(pal.amber, 2));
+                    ctlTitleIcon.setColor(pal.amber);
                     ctlStatusText.setText("DTBO 互斥");
                     ctlStatusText.setTextColor(pal.amber);
                     ctlNotice.setText("当前已运行 DTBO 模式，请先恢复原厂 DTBO 并重启后再用动态模式。");
@@ -2395,14 +2798,14 @@ public class MainActivity extends Activity {
                     if (capDtbo) {
                         ctlActionBtn.setText("前往 DTBO 模式恢复原厂");
                         ctlActionBtn.setTextColor(pal.accent);
-                        ctlActionBtn.setBackground(roundedStrokeBox(pal.tint, pal.tintStroke, 12, 1));
+                        ctlActionBtn.setBackground(roundedBox(pal.tint, 12));
                         ctlActionBtn.setOnClickListener(v -> switchEngineTab(true));
                         ctlActionBtn.setVisibility(View.VISIBLE);
                     } else {
                         ctlActionBtn.setVisibility(View.GONE);
                     }
                 } else if (!koOk) {
-                    ctlAccentBar.setBackground(roundedBox(pal.amber, 2));
+                    ctlTitleIcon.setColor(pal.amber);
                     ctlStatusText.setText("未适配");
                     ctlStatusText.setTextColor(pal.amber);
                     String baseMsg = !isEmpty(incompatReason) ? incompatReason : "当前固件或内核暂未适配动态模式。";
@@ -2413,7 +2816,7 @@ public class MainActivity extends Activity {
                     if (capDtbo) {
                         ctlActionBtn.setText("切换到 DTBO 模式");
                         ctlActionBtn.setTextColor(pal.accent);
-                        ctlActionBtn.setBackground(roundedStrokeBox(pal.tint, pal.tintStroke, 12, 1));
+                        ctlActionBtn.setBackground(roundedBox(pal.tint, 12));
                         ctlActionBtn.setOnClickListener(v -> switchEngineTab(true));
                         ctlActionBtn.setVisibility(View.VISIBLE);
                     } else {
@@ -2422,7 +2825,7 @@ public class MainActivity extends Activity {
                 } else {
                     ctlBody.setVisibility(View.VISIBLE);
                     if (fuseTripped) {
-                        ctlAccentBar.setBackground(roundedBox(pal.danger, 2));
+                        ctlTitleIcon.setColor(pal.danger);
                         ctlStatusText.setText("已熔断");
                         ctlStatusText.setTextColor(pal.danger);
                         ctlNotice.setText("上次开机加载未完成，已自动熔断并关闭开机自启。");
@@ -2430,11 +2833,11 @@ public class MainActivity extends Activity {
                         ctlNotice.setVisibility(View.VISIBLE);
                         ctlActionBtn.setText("清除熔断标记");
                         ctlActionBtn.setTextColor(pal.danger);
-                        ctlActionBtn.setBackground(roundedStrokeBox(pal.dangerBg, pal.dangerRim, 12, 1));
+                        ctlActionBtn.setBackground(roundedBox(pal.dangerBg, 12));
                         ctlActionBtn.setOnClickListener(v -> runMutation("clear_fuse", "", "", "已清除开机熔断标记"));
                         ctlActionBtn.setVisibility(View.VISIBLE);
                     } else {
-                        ctlAccentBar.setBackground(roundedBox(pal.cyan, 2));
+                        ctlTitleIcon.setColor(pal.accent);
                         ctlNotice.setVisibility(View.GONE);
                         ctlActionBtn.setVisibility(View.GONE);
                     }
@@ -2462,23 +2865,37 @@ public class MainActivity extends Activity {
                         styleTile(discBtn55, curP == 55, canControlPps && !busy && curP != 55);
 
                         boolean showBoost3 = capBoostMax >= 2;
-                        boostDivider.setVisibility(showBoost3 ? View.VISIBLE : View.GONE);
                         boost3Section.setVisibility(showBoost3 ? View.VISIBLE : View.GONE);
                         if (showBoost3) {
                             boolean boostInteract = canControlPps && !busy && curP > 0;
-                            boost3Section.setAlpha(curP > 0 ? 1.0f : 0.42f);
+                            boost3Section.setAlpha(curP > 0 ? 1.0f : 0.48f);
+                            int vbatMv = parseIntOr(d.get("pps_full_vbat"), 0);
+                            String cvSuffix = (curP > 0 && curB > 0 && vbatMv > 3000)
+                                    ? String.format(Locale.US, " · %.2fV", vbatMv / 1000.0) : "";
+
+                            if (curP > 0 && curB == 2) {
+                                boost3Section.setBackground(roundedStrokeBox(pal.turboBg, pal.turboStroke, 15, 1));
+                                boost3Icon.setColor(pal.turboAccent);
+                                boost3Label.setTextColor(pal.turboInk);
+                                boost3Badge.setText("极速" + cvSuffix);
+                                boost3Badge.setTextColor(pal.turboAccent);
+                            } else if (curP > 0 && curB == 1) {
+                                boost3Section.setBackground(roundedStrokeBox(pal.boostBg, pal.boostStroke, 15, 1));
+                                boost3Icon.setColor(pal.boostSwitch);
+                                boost3Label.setTextColor(pal.boostInk);
+                                boost3Badge.setText("均衡加速" + cvSuffix);
+                                boost3Badge.setTextColor(pal.boostSwitch);
+                            } else {
+                                boost3Section.setBackground(roundedBox(pal.inset, 15));
+                                boost3Icon.setColor(pal.muted);
+                                boost3Label.setTextColor(pal.ink);
+                                boost3Badge.setText("关闭");
+                                boost3Badge.setTextColor(pal.muted);
+                            }
+
                             styleBoost3(boost3Btn0, curP > 0 && curB == 0, 0, boostInteract && curB != 0);
                             styleBoost3(boost3Btn1, curP > 0 && curB == 1, 1, boostInteract && curB != 1);
                             styleBoost3(boost3Btn2, curP > 0 && curB == 2, 2, boostInteract && curB != 2);
-
-                            int vbatMv = parseIntOr(d.get("pps_full_vbat"), 0);
-                            if (curP > 0 && curB > 0 && vbatMv > 3000) {
-                                boost3Vbat.setText(String.format(Locale.US, "CV %.2f V", vbatMv / 1000.0));
-                                boost3Vbat.setTextColor(curB == 2 ? pal.turbo : pal.amber);
-                                boost3Vbat.setVisibility(View.VISIBLE);
-                            } else {
-                                boost3Vbat.setVisibility(View.GONE);
-                            }
                         }
                     } else if ("slider".equals(powerMode)) {
                         if (!fuseTripped) {
@@ -2501,7 +2918,7 @@ public class MainActivity extends Activity {
                         }
                         if (!busy) {
                             applyBtn.setEnabled(canControlPps);
-                            applyBtn.setAlpha(canControlPps ? 1.0f : 0.45f);
+                            applyBtn.setAlpha(canControlPps ? 1.0f : 0.48f);
                         }
                         boost2Row.toggle.setChecked(cfgBoost >= 1);
                         boost2Row.setEnabled(canControlPps && !busy);
@@ -2525,7 +2942,7 @@ public class MainActivity extends Activity {
         // 4. Dedicated UFCS Card
         ufcsCard.setVisibility(capUfcs ? View.VISIBLE : View.GONE);
         if (capUfcs) {
-            ufcsAccentBar.setBackground(roundedBox(ufcsDisabled ? pal.green : pal.muted, 2));
+            ufcsTitleIcon.setColor(pal.accent);
             ufcsStatusText.setText(ufcsDisabled ? "已关闭" : "默认");
             ufcsStatusText.setTextColor(ufcsDisabled ? pal.green : pal.muted);
             ufcsRow.toggle.setChecked(ufcsDisabled);
@@ -2614,6 +3031,71 @@ public class MainActivity extends Activity {
             kvFuse.value.setTextColor(fuseTripped ? pal.danger : pal.green);
         } else {
             kvFuse.set("", false);
+        }
+    }
+
+    private void renderDualCellStatus(boolean hasDualCell, double c1, double c2, double singleBattV) {
+        if (cellVoltSection == null) return;
+        if (!hasDualCell) {
+            // Single-cell device: only show alert if voltage is abnormal
+            boolean overV = !Double.isNaN(singleBattV) && singleBattV >= 4.585 && singleBattV < 5.2;
+            boolean underV = !Double.isNaN(singleBattV) && singleBattV > 1.5 && singleBattV <= 3.150;
+            if (!overV && !underV) {
+                cellVoltSection.setVisibility(View.GONE);
+                return;
+            }
+            cellVoltSection.setVisibility(View.VISIBLE);
+            cell1ValText.setText(String.format(Locale.US, "%.3f V", singleBattV));
+            cell1ValText.setTextColor(Color.parseColor("#FFB4B4"));
+            cell2ValText.setText("—");
+            cell2ValText.setTextColor(Color.parseColor("#CBE3FF"));
+            cellDeltaText.setText("");
+            cellWarnBadge.setVisibility(View.VISIBLE);
+            cellAlertText.setVisibility(View.VISIBLE);
+            cellAlertText.setText(overV
+                    ? String.format(Locale.US, "! 电芯电压过高（%.3fV），超安全上限会触发快充保护降档", singleBattV)
+                    : String.format(Locale.US, "! 电芯电压偏低（%.3fV），建议尽快充电避免过放", singleBattV));
+            return;
+        }
+
+        cellVoltSection.setVisibility(View.VISIBLE);
+        int deltaMv = (int) Math.round(Math.abs(c1 - c2) * 1000.0);
+        boolean c1Over = c1 >= 4.585;
+        boolean c2Over = c2 >= 4.585;
+        boolean c1Low = c1 <= 3.150;
+        boolean c2Low = c2 <= 3.150;
+        boolean imbalance = deltaMv >= 120;
+        boolean abnormal = c1Over || c2Over || c1Low || c2Low || imbalance;
+
+        int errCol = Color.parseColor("#FFB4B4");
+        cell1ValText.setText(String.format(Locale.US, "%.3f V", c1));
+        cell1ValText.setTextColor((c1Over || c1Low || imbalance) ? errCol : Color.WHITE);
+        cell2ValText.setText(String.format(Locale.US, "%.3f V", c2));
+        cell2ValText.setTextColor((c2Over || c2Low || imbalance) ? errCol : Color.WHITE);
+
+        cellDeltaText.setText("Δ" + deltaMv + "mV");
+        cellDeltaText.setTextColor(imbalance ? errCol : Color.parseColor("#CBE3FF"));
+        cellWarnBadge.setVisibility(abnormal ? View.VISIBLE : View.GONE);
+
+        if (abnormal) {
+            double maxC = Math.max(c1, c2);
+            double minC = Math.min(c1, c2);
+            StringBuilder msg = new StringBuilder("! ");
+            if (c1Over || c2Over) {
+                msg.append(String.format(Locale.US, "单电芯电压过高（%.3fV，超安全截止阈值，将触发内核降档保护）", maxC));
+            }
+            if (imbalance) {
+                if (msg.length() > 2) msg.append("；");
+                msg.append(String.format(Locale.US, "双电芯压差过大（Δ%dmV，存在老化/失衡风险，建议检测电池）", deltaMv));
+            }
+            if (c1Low || c2Low) {
+                if (msg.length() > 2) msg.append("；");
+                msg.append(String.format(Locale.US, "单电芯电压偏低（%.3fV，请尽快充电避免过放）", minC));
+            }
+            cellAlertText.setText(msg.toString());
+            cellAlertText.setVisibility(View.VISIBLE);
+        } else {
+            cellAlertText.setVisibility(View.GONE);
         }
     }
 
@@ -2834,11 +3316,9 @@ public class MainActivity extends Activity {
         private final float radius;
         private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path clipPath = new Path();
         private final Path wavePath = new Path();
         private final RectF bounds = new RectF();
-        private final RectF rimBounds = new RectF();
         private int lastW = -1;
         private int lastH = -1;
 
@@ -2850,9 +3330,6 @@ public class MainActivity extends Activity {
             float d = ctx.getResources().getDisplayMetrics().density;
             wavePaint.setStyle(Paint.Style.STROKE);
             wavePaint.setStrokeWidth(d * 0.7f);
-            rimPaint.setStyle(Paint.Style.STROKE);
-            rimPaint.setStrokeWidth(Math.max(1f, d));
-            rimPaint.setColor(pal.meterRim);
         }
 
         @Override
@@ -2865,25 +3342,23 @@ public class MainActivity extends Activity {
                 lastW = w;
                 lastH = h;
                 bounds.set(0, 0, w, h);
-                float halfStroke = rimPaint.getStrokeWidth() / 2f;
-                rimBounds.set(halfStroke, halfStroke, w - halfStroke, h - halfStroke);
                 clipPath.reset();
                 clipPath.addRoundRect(bounds, radius, radius, Path.Direction.CW);
 
                 bgPaint.setShader(new LinearGradient(
-                        0f, h, w * 0.88f, 0f,
-                        new int[]{pal.meter0, pal.meter1, pal.meter2, pal.meter3},
-                        new float[]{0f, 0.48f, 0.85f, 1f},
+                        0f, h, w * 0.9f, 0f,
+                        new int[]{pal.meter0, pal.meter1, pal.meter2},
+                        new float[]{0f, 0.58f, 1f},
                         Shader.TileMode.CLAMP));
 
                 wavePaint.setShader(new LinearGradient(
                         0f, 0f, w, 0f,
                         new int[]{
-                                Color.argb(62, 110, 200, 255),
-                                Color.argb(14, 110, 200, 255),
-                                Color.argb(58, 92, 232, 255),
-                                Color.argb(24, 92, 232, 255),
-                                Color.argb(92, 124, 255, 224)
+                                Color.argb(56, 120, 210, 255),
+                                Color.argb(14, 120, 210, 255),
+                                Color.argb(52, 92, 232, 255),
+                                Color.argb(22, 92, 232, 255),
+                                Color.argb(82, 164, 255, 218)
                         },
                         new float[]{0f, 0.22f, 0.56f, 0.78f, 1f},
                         Shader.TileMode.CLAMP));
@@ -2894,8 +3369,8 @@ public class MainActivity extends Activity {
             canvas.drawRect(bounds, bgPaint);
 
             float sx = w / 358f;
-            float sy = (h * 0.70f) / 181f;
-            for (int i = 0; i < 14; i++) {
+            float sy = (h * 0.44f) / 181f;
+            for (int i = 0; i < 12; i++) {
                 float y0 = (148f + i * 2.8f) * sy;
                 float c1y = (220f - i * 2.6f) * sy;
                 float c2y = (118f + i * 3.8f) * sy;
@@ -2910,8 +3385,87 @@ public class MainActivity extends Activity {
                 canvas.drawPath(wavePath, wavePaint);
             }
             canvas.restoreToCount(save);
+        }
+    }
 
-            canvas.drawRoundRect(rimBounds, radius, radius, rimPaint);
+    // Native vector icons matching WebUI's SVG iconography (Sparkle, Flame, Plug, Stats)
+    private static final class CardIconView extends View {
+        static final int SPARKLE = 0;
+        static final int FLAME = 1;
+        static final int PLUG = 2;
+        static final int STATS = 3;
+
+        private final int kind;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        CardIconView(Context ctx, int kind, int color) {
+            super(ctx);
+            this.kind = kind;
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 1.75f);
+        }
+
+        void setColor(int color) {
+            if (paint.getColor() != color) {
+                paint.setColor(color);
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float s = Math.min(getWidth(), getHeight()) / 24f;
+            if (s <= 0f) return;
+            path.reset();
+            if (kind == SPARKLE) {
+                path.moveTo(12f * s, 3f * s);
+                path.lineTo(13.9f * s, 8.1f * s);
+                path.lineTo(19f * s, 10f * s);
+                path.lineTo(13.9f * s, 11.9f * s);
+                path.lineTo(12f * s, 17f * s);
+                path.lineTo(10.1f * s, 11.9f * s);
+                path.lineTo(5f * s, 10f * s);
+                path.lineTo(10.1f * s, 8.1f * s);
+                path.close();
+                canvas.drawPath(path, paint);
+                canvas.drawLine(19f * s, 16f * s, 19f * s, 20f * s, paint);
+                canvas.drawLine(17f * s, 18f * s, 21f * s, 18f * s, paint);
+                canvas.drawLine(5f * s, 4f * s, 5f * s, 7f * s, paint);
+                canvas.drawLine(3.5f * s, 5.5f * s, 6.5f * s, 5.5f * s, paint);
+            } else if (kind == FLAME) {
+                path.moveTo(12f * s, 3f * s);
+                path.cubicTo(15.6f * s, 6.6f * s, 19f * s, 9.8f * s, 19f * s, 14f * s);
+                path.cubicTo(19f * s, 17.9f * s, 15.9f * s, 21f * s, 12f * s, 21f * s);
+                path.cubicTo(8.1f * s, 21f * s, 5f * s, 17.9f * s, 5f * s, 14f * s);
+                path.cubicTo(5f * s, 9.8f * s, 8.4f * s, 6.6f * s, 12f * s, 3f * s);
+                canvas.drawPath(path, paint);
+                path.reset();
+                path.moveTo(12f * s, 10.5f * s);
+                path.cubicTo(13.8f * s, 12.2f * s, 14.8f * s, 13.6f * s, 14.8f * s, 15.2f * s);
+                path.cubicTo(14.8f * s, 16.8f * s, 13.5f * s, 18f * s, 12f * s, 18f * s);
+                path.cubicTo(10.5f * s, 18f * s, 9.2f * s, 16.8f * s, 9.2f * s, 15.2f * s);
+                path.cubicTo(9.2f * s, 13.6f * s, 10.2f * s, 12.2f * s, 12f * s, 10.5f * s);
+                canvas.drawPath(path, paint);
+            } else if (kind == PLUG) {
+                canvas.drawLine(8f * s, 3f * s, 8f * s, 7f * s, paint);
+                canvas.drawLine(16f * s, 3f * s, 16f * s, 7f * s, paint);
+                path.moveTo(6f * s, 7f * s);
+                path.lineTo(18f * s, 7f * s);
+                path.lineTo(18f * s, 11f * s);
+                path.cubicTo(18f * s, 14.5f * s, 15.3f * s, 17f * s, 12f * s, 17f * s);
+                path.cubicTo(8.7f * s, 17f * s, 6f * s, 14.5f * s, 6f * s, 11f * s);
+                path.close();
+                canvas.drawPath(path, paint);
+                canvas.drawLine(12f * s, 17f * s, 12f * s, 21f * s, paint);
+            } else {
+                canvas.drawLine(5f * s, 20f * s, 5f * s, 14f * s, paint);
+                canvas.drawLine(12f * s, 20f * s, 12f * s, 4f * s, paint);
+                canvas.drawLine(19f * s, 20f * s, 19f * s, 9f * s, paint);
+            }
         }
     }
 
@@ -2951,88 +3505,17 @@ public class MainActivity extends Activity {
                 float x = i * (cellW + gap);
                 if (i < lit) {
                     if (charging) {
-                        paint.setColor(i >= lit - 2 ? Color.parseColor("#7CFFE0")
-                                : (i >= 6 ? Color.parseColor("#4CE6DC") : Color.parseColor("#3BC8FF")));
+                        paint.setColor(i >= lit - 2 ? Color.parseColor("#A4FFDA")
+                                : (i >= 6 ? Color.parseColor("#5CE6D8") : Color.parseColor("#4CC6FF")));
                     } else {
-                        paint.setColor(i >= 6 ? Color.parseColor("#64E8D8") : Color.parseColor("#56B8FF"));
+                        paint.setColor(i >= 6 ? Color.parseColor("#7CE8D8") : Color.parseColor("#64BEFF"));
                     }
                 } else {
-                    paint.setColor(Color.argb(42, 255, 255, 255));
+                    paint.setColor(Color.argb(45, 255, 255, 255));
                 }
                 cell.set(x, 0f, x + cellW, h);
                 canvas.drawRoundRect(cell, corner, corner, paint);
             }
-        }
-    }
-
-    // Real-time wattage output telemetry rail (0W — mid — PEAK XXW)
-    private static final class PowerTelemetryRailView extends View {
-        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF trackRect = new RectF();
-        private final RectF fillRect = new RectF();
-        private final float d;
-        private double watts = 0.0;
-        private int capW = 55;
-        private boolean charging = false;
-        private int lastW = -1;
-
-        PowerTelemetryRailView(Context ctx) {
-            super(ctx);
-            d = ctx.getResources().getDisplayMetrics().density;
-            bgPaint.setColor(Color.parseColor("#6B060E22"));
-            textPaint.setTextSize(d * 10f);
-            textPaint.setTypeface(Typeface.MONOSPACE);
-        }
-
-        void update(double wVal, int cap, boolean chg) {
-            this.watts = Math.max(0.0, wVal);
-            this.capW = Math.max(10, cap);
-            this.charging = chg;
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            int w = getWidth();
-            int h = getHeight();
-            if (w <= 0 || h <= 0) return;
-
-            float barH = d * 5f;
-            float r = barH / 2f;
-            trackRect.set(0f, 0f, w, barH);
-            canvas.drawRoundRect(trackRect, r, r, bgPaint);
-
-            float frac = (float) Math.max(0.03, Math.min(1.0, watts / capW));
-            float fillW = Math.max(d * 8f, w * frac);
-            if (charging) {
-                if (w != lastW || fillPaint.getShader() == null) {
-                    lastW = w;
-                    fillPaint.setShader(new LinearGradient(
-                            0f, 0f, w, 0f,
-                            new int[]{Color.parseColor("#3598FF"), Color.parseColor("#4CE0FF"), Color.parseColor("#7CFFE0")},
-                            new float[]{0f, 0.65f, 1f},
-                            Shader.TileMode.CLAMP));
-                }
-            } else {
-                fillPaint.setShader(null);
-                fillPaint.setColor(Color.argb(115, 148, 200, 255));
-            }
-            fillRect.set(0f, 0f, fillW, barH);
-            canvas.drawRoundRect(fillRect, r, r, fillPaint);
-
-            float textY = h - d * 1f;
-            textPaint.setColor(Color.argb(145, 190, 220, 255));
-            textPaint.setTextAlign(Paint.Align.LEFT);
-            canvas.drawText("0W", 0f, textY, textPaint);
-
-            textPaint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText(Math.round(capW * 0.6f) + "W", w * 0.5f, textY, textPaint);
-
-            textPaint.setColor(charging ? Color.parseColor("#7CFFE0") : Color.argb(170, 190, 220, 255));
-            textPaint.setTextAlign(Paint.Align.RIGHT);
-            canvas.drawText("PEAK " + capW + "W", w, textY, textPaint);
         }
     }
 
@@ -3154,10 +3637,9 @@ public class MainActivity extends Activity {
         final LinearLayout box;
         final TextView title;
         final TextView sub;
-        final View indicator;
         final int radiusDp;
-        TileBtn(LinearLayout box, TextView title, TextView sub, View indicator, int radiusDp) {
-            this.box = box; this.title = title; this.sub = sub; this.indicator = indicator; this.radiusDp = radiusDp;
+        TileBtn(LinearLayout box, TextView title, TextView sub, int radiusDp) {
+            this.box = box; this.title = title; this.sub = sub; this.radiusDp = radiusDp;
         }
     }
 
@@ -3175,13 +3657,15 @@ public class MainActivity extends Activity {
         final LinearLayout row;
         final TextView title;
         final NativeSwitch toggle;
-        ToggleRow(LinearLayout row, TextView title, NativeSwitch toggle) {
-            this.row = row; this.title = title; this.toggle = toggle;
+        final ThemePalette pal;
+        ToggleRow(LinearLayout row, TextView title, NativeSwitch toggle, ThemePalette pal) {
+            this.row = row; this.title = title; this.toggle = toggle; this.pal = pal;
         }
         void setEnabled(boolean en) {
             row.setEnabled(en);
             toggle.setEnabled(en);
-            row.setAlpha(en ? 1.0f : 0.42f);
+            title.setTextColor(en ? pal.ink : pal.muted);
+            toggle.setAlpha(en ? 1.0f : 0.6f);
         }
     }
 
@@ -3189,14 +3673,12 @@ public class MainActivity extends Activity {
         private final ThemePalette pal;
         private final View thumb;
         private final int trackH;
-        private final float d;
         private boolean checked = false;
 
         NativeSwitch(Context ctx, ThemePalette pal, int trackW, int trackH, int thumbSize, int pad) {
             super(ctx);
             this.pal = pal;
             this.trackH = trackH;
-            this.d = ctx.getResources().getDisplayMetrics().density;
             setLayoutParams(new LinearLayout.LayoutParams(trackW, trackH));
             setPadding(pad, pad, pad, pad);
 
@@ -3205,7 +3687,7 @@ public class MainActivity extends Activity {
             thumbBg.setShape(GradientDrawable.OVAL);
             thumbBg.setColor(Color.WHITE);
             thumb.setBackground(thumbBg);
-            thumb.setElevation(3f);
+            thumb.setElevation(2f);
             addView(thumb, new FrameLayout.LayoutParams(thumbSize, thumbSize, Gravity.START | Gravity.CENTER_VERTICAL));
             render();
         }
@@ -3218,16 +3700,8 @@ public class MainActivity extends Activity {
         }
 
         private void render() {
-            GradientDrawable track;
-            if (checked) {
-                track = new GradientDrawable(
-                        GradientDrawable.Orientation.LEFT_RIGHT, new int[]{pal.blueStart, pal.blueEnd});
-                track.setStroke(Math.max(1, Math.round(d)), pal.blueRim);
-            } else {
-                track = new GradientDrawable();
-                track.setColor(pal.swOff);
-                track.setStroke(Math.max(1, Math.round(d)), pal.swOffStroke);
-            }
+            GradientDrawable track = new GradientDrawable();
+            track.setColor(checked ? pal.blue : pal.swOff);
             track.setCornerRadius(trackH / 2f);
             setBackground(track);
 

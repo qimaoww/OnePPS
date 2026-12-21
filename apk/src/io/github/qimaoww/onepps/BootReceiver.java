@@ -11,6 +11,9 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         final PendingResult pending = goAsync();
+        if (ChargeMonitorService.isEnabled(context)) {
+            ChargeMonitorService.syncServiceState(context);
+        }
         new Thread(() -> {
             try {
                 // If rootless OnePPS KSU daemon is running, module service.sh owns boot

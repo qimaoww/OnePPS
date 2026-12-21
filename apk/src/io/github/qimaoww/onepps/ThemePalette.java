@@ -6,174 +6,131 @@ public final class ThemePalette {
     public final boolean dark;
     public final int page;
     public final int card;
-    public final int cardStroke;
     public final int inset;
-    public final int insetStroke;
     public final int line;
     public final int ink;
     public final int muted;
     public final int blue;
-    public final int blueStart;
-    public final int blueEnd;
-    public final int blueRim;
-    public final int cyan;
     public final int accent;
     public final int tint;
-    public final int tintStroke;
     public final int green;
-    public final int greenBg;
     public final int amber;
-    public final int amberBg;
-    public final int amberRimSoft;
-    public final int amberStart;
-    public final int amberEnd;
-    public final int amberRim;
-    public final int turbo;
-    public final int turboStart;
-    public final int turboEnd;
-    public final int turboRim;
     public final int danger;
     public final int dangerBg;
-    public final int dangerRim;
     public final int swOff;
-    public final int swOffStroke;
     public final int logBg;
 
-    // Deep obsidian-cobalt hero instrument tokens (constant across dark & light)
-    public final int meter0 = Color.parseColor("#081436");
-    public final int meter1 = Color.parseColor("#12349C");
-    public final int meter2 = Color.parseColor("#1D5CF2");
-    public final int meter3 = Color.parseColor("#2785FF");
-    public final int meterRim = Color.parseColor("#5C74C6FF");
-    public final int meterMint = Color.parseColor("#7CFFE0");
+    // WebUI-aligned 3-tier Charge Boost surfaces & accents
+    public final int boostBg;
+    public final int boostStroke;
+    public final int boostInk;
+    public final int boostSwitch;
+    public final int turboBg;
+    public final int turboStroke;
+    public final int turboInk;
+    public final int turboAccent;
+    public final int boostTrack;
+
+    // WebUI-aligned Hero Meter cobalt gradient tokens (constant across light & dark)
+    public final int meter0 = Color.parseColor("#102563");
+    public final int meter1 = Color.parseColor("#1A49D6");
+    public final int meter2 = Color.parseColor("#3987FF");
+    public final int meterMint = Color.parseColor("#A4FFDA");
     public final int meterCyan = Color.parseColor("#5CE8FF");
-    public final int meterSubtle = Color.parseColor("#D8E8FF");
+    public final int meterSubtle = Color.parseColor("#DCEAFF");
+    public final int meterHairline = Color.parseColor("#36FFFFFF");
 
     private ThemePalette(
-            boolean dark, int page, int card, int cardStroke,
-            int inset, int insetStroke, int line,
-            int ink, int muted,
-            int blue, int blueStart, int blueEnd, int blueRim,
-            int cyan, int accent, int tint, int tintStroke,
-            int green, int greenBg,
-            int amber, int amberBg, int amberRimSoft, int amberStart, int amberEnd, int amberRim,
-            int turbo, int turboStart, int turboEnd, int turboRim,
-            int danger, int dangerBg, int dangerRim,
-            int swOff, int swOffStroke, int logBg
+            boolean dark, int page, int card, int inset, int line,
+            int ink, int muted, int blue, int accent, int tint,
+            int green, int amber, int danger, int dangerBg, int swOff, int logBg,
+            int boostBg, int boostStroke, int boostInk, int boostSwitch,
+            int turboBg, int turboStroke, int turboInk, int turboAccent,
+            int boostTrack
     ) {
         this.dark = dark;
         this.page = page;
         this.card = card;
-        this.cardStroke = cardStroke;
         this.inset = inset;
-        this.insetStroke = insetStroke;
         this.line = line;
         this.ink = ink;
         this.muted = muted;
         this.blue = blue;
-        this.blueStart = blueStart;
-        this.blueEnd = blueEnd;
-        this.blueRim = blueRim;
-        this.cyan = cyan;
         this.accent = accent;
         this.tint = tint;
-        this.tintStroke = tintStroke;
         this.green = green;
-        this.greenBg = greenBg;
         this.amber = amber;
-        this.amberBg = amberBg;
-        this.amberRimSoft = amberRimSoft;
-        this.amberStart = amberStart;
-        this.amberEnd = amberEnd;
-        this.amberRim = amberRim;
-        this.turbo = turbo;
-        this.turboStart = turboStart;
-        this.turboEnd = turboEnd;
-        this.turboRim = turboRim;
         this.danger = danger;
         this.dangerBg = dangerBg;
-        this.dangerRim = dangerRim;
         this.swOff = swOff;
-        this.swOffStroke = swOffStroke;
         this.logBg = logBg;
+        this.boostBg = boostBg;
+        this.boostStroke = boostStroke;
+        this.boostInk = boostInk;
+        this.boostSwitch = boostSwitch;
+        this.turboBg = turboBg;
+        this.turboStroke = turboStroke;
+        this.turboInk = turboInk;
+        this.turboAccent = turboAccent;
+        this.boostTrack = boostTrack;
     }
 
     public static ThemePalette of(boolean dark) {
         if (dark) {
             return new ThemePalette(
                     true,
-                    Color.parseColor("#090D16"), // page
-                    Color.parseColor("#111725"), // card
-                    Color.parseColor("#1E2A42"), // cardStroke
-                    Color.parseColor("#192236"), // inset
-                    Color.parseColor("#25334F"), // insetStroke
-                    Color.parseColor("#1D2840"), // line
-                    Color.parseColor("#F2F6FF"), // ink
-                    Color.parseColor("#8D9EBD"), // muted
-                    Color.parseColor("#2460FF"), // blue
-                    Color.parseColor("#1D52F0"), // blueStart
-                    Color.parseColor("#3584FF"), // blueEnd
-                    Color.parseColor("#6BAEFF"), // blueRim
-                    Color.parseColor("#4CE0FF"), // cyan
-                    Color.parseColor("#7EB5FF"), // accent
-                    Color.parseColor("#172544"), // tint
-                    Color.parseColor("#274073"), // tintStroke
-                    Color.parseColor("#5CF2C8"), // green
-                    Color.parseColor("#102826"), // greenBg
-                    Color.parseColor("#F5A623"), // amber
-                    Color.parseColor("#2A2112"), // amberBg
-                    Color.parseColor("#5C431C"), // amberRimSoft
-                    Color.parseColor("#C97608"), // amberStart
-                    Color.parseColor("#F5A92A"), // amberEnd
-                    Color.parseColor("#FFD17A"), // amberRim
-                    Color.parseColor("#FF5E42"), // turbo
-                    Color.parseColor("#D43B22"), // turboStart
-                    Color.parseColor("#FF6947"), // turboEnd
-                    Color.parseColor("#FFA18A"), // turboRim
-                    Color.parseColor("#FF8D85"), // danger
-                    Color.parseColor("#2C1820"), // dangerBg
-                    Color.parseColor("#5E2B36"), // dangerRim
-                    Color.parseColor("#1E283D"), // swOff
-                    Color.parseColor("#314161"), // swOffStroke
-                    Color.parseColor("#0B101B")  // logBg
+                    Color.parseColor("#0E121B"), // page
+                    Color.parseColor("#191F2B"), // card
+                    Color.parseColor("#242D3E"), // inset
+                    Color.parseColor("#303948"), // line
+                    Color.parseColor("#F3F6FF"), // ink
+                    Color.parseColor("#AFBCD3"), // muted
+                    Color.parseColor("#245CF3"), // blue
+                    Color.parseColor("#97B7FF"), // accent
+                    Color.parseColor("#202F50"), // tint
+                    Color.parseColor("#87E9BC"), // green
+                    Color.parseColor("#FFD27D"), // amber
+                    Color.parseColor("#FFADA6"), // danger
+                    Color.parseColor("#3A2229"), // dangerBg
+                    Color.parseColor("#53617B"), // swOff
+                    Color.parseColor("#242D3E"), // logBg
+                    Color.parseColor("#25221A"), // boostBg
+                    Color.parseColor("#6B5224"), // boostStroke
+                    Color.parseColor("#FFE09E"), // boostInk
+                    Color.parseColor("#E8A230"), // boostSwitch
+                    Color.parseColor("#2E1D1C"), // turboBg
+                    Color.parseColor("#7C3B32"), // turboStroke
+                    Color.parseColor("#FFB6AA"), // turboInk
+                    Color.parseColor("#F05D44"), // turboAccent
+                    Color.parseColor("#1E2534")  // boostTrack
             );
         }
         return new ThemePalette(
                 false,
-                Color.parseColor("#EDF1F8"), // page
+                Color.parseColor("#F2F4F8"), // page
                 Color.parseColor("#FFFFFF"), // card
-                Color.parseColor("#D8E2F0"), // cardStroke
-                Color.parseColor("#F1F5FB"), // inset
-                Color.parseColor("#DCE5F2"), // insetStroke
-                Color.parseColor("#E3EAF4"), // line
-                Color.parseColor("#10192B"), // ink
-                Color.parseColor("#61718D"), // muted
-                Color.parseColor("#1E56F2"), // blue
-                Color.parseColor("#1A4EE8"), // blueStart
-                Color.parseColor("#2F7BFF"), // blueEnd
-                Color.parseColor("#78B4FF"), // blueRim
-                Color.parseColor("#0098C7"), // cyan
-                Color.parseColor("#1B50DC"), // accent
+                Color.parseColor("#F1F4F9"), // inset
+                Color.parseColor("#E5E9F1"), // line
+                Color.parseColor("#161E30"), // ink
+                Color.parseColor("#606D83"), // muted
+                Color.parseColor("#245CF3"), // blue
+                Color.parseColor("#2054D7"), // accent
                 Color.parseColor("#EAF1FF"), // tint
-                Color.parseColor("#C8DCFF"), // tintStroke
-                Color.parseColor("#0E7F5B"), // green
-                Color.parseColor("#E4F7F0"), // greenBg
-                Color.parseColor("#C87604"), // amber
-                Color.parseColor("#FEF5E4"), // amberBg
-                Color.parseColor("#F3D299"), // amberRimSoft
-                Color.parseColor("#C97506"), // amberStart
-                Color.parseColor("#EC9A1C"), // amberEnd
-                Color.parseColor("#FFC96B"), // amberRim
-                Color.parseColor("#DC3F26"), // turbo
-                Color.parseColor("#CC341D"), // turboStart
-                Color.parseColor("#F25A3C"), // turboEnd
-                Color.parseColor("#FF9D87"), // turboRim
-                Color.parseColor("#C4322B"), // danger
-                Color.parseColor("#FDECEB"), // dangerBg
-                Color.parseColor("#F5C2BE"), // dangerRim
-                Color.parseColor("#DCE4F0"), // swOff
-                Color.parseColor("#C3D0E3"), // swOffStroke
-                Color.parseColor("#F4F7FC")  // logBg
+                Color.parseColor("#13744E"), // green
+                Color.parseColor("#94641F"), // amber
+                Color.parseColor("#B13831"), // danger
+                Color.parseColor("#FFEDE9"), // dangerBg
+                Color.parseColor("#BFC9DA"), // swOff
+                Color.parseColor("#F1F4F9"), // logBg
+                Color.parseColor("#FFF8EB"), // boostBg
+                Color.parseColor("#F2CF8D"), // boostStroke
+                Color.parseColor("#7C4A03"), // boostInk
+                Color.parseColor("#D9820B"), // boostSwitch
+                Color.parseColor("#FFF1EE"), // turboBg
+                Color.parseColor("#F3B2A5"), // turboStroke
+                Color.parseColor("#9C2516"), // turboInk
+                Color.parseColor("#D93F28"), // turboAccent
+                Color.parseColor("#F8FAFC")  // boostTrack
         );
     }
 }

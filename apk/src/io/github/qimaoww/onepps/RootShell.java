@@ -175,7 +175,7 @@ public final class RootShell {
             tErr.join(2000);
             return new Result(proc.exitValue(), outBuf.toString(), errBuf.toString());
         } catch (IOException e) {
-            return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块免 Root 联动，或授予 Root 权限");
+            return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             if (proc != null) proc.destroyForcibly();
@@ -247,7 +247,7 @@ public final class RootShell {
         Result probe = execSu(probeCmd, 6000);
         if (probe.code != 0) {
             payloadSynced = false;
-            return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块免 Root 联动，或授予 Root 权限");
+            return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
         }
 
         if (!force && "READY".equals(probe.stdout.trim())) {
@@ -335,7 +335,7 @@ public final class RootShell {
         Result init = ensureReady(ctx, false);
         if (init.code != 0) {
             if (oldDaemonReject) {
-                return new Result(22, "", "当前 KSU 模块不支持免 Root 控制 DTBO，请升级模块或授予 Root 权限");
+                return new Result(22, "", "当前 KSU 模块不支持 KSU 联动控制 DTBO，请升级模块或授予 Root 权限");
             }
             return init;
         }
