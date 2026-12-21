@@ -402,9 +402,6 @@ public class ChargeMonitorService extends Service {
                     line2.append(" / ").append(String.format(Locale.US, usbP >= 10.0 ? "%.1fW" : "%.2fW", usbP));
                 }
             }
-            if (profile != null && !profile.isEmpty()) {
-                line2.append(" · ").append(profile);
-            }
         }
         if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
             double diffMv = Math.abs(c1 - c2) * 1000.0;
@@ -427,16 +424,9 @@ public class ChargeMonitorService extends Service {
             bigText = content;
         }
 
-        String subText;
-        if (charging) {
-            subText = (profile != null && !profile.isEmpty()) ? profile : protoDisplay;
-        } else {
-            subText = (profile != null && !profile.isEmpty()) ? ("未连接 · " + profile) : "未连接";
-        }
-
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
-            nm.notify(NOTIF_ID, buildNotification(title, content, bigText, subText));
+            nm.notify(NOTIF_ID, buildNotification(title, content, bigText, null));
         }
     }
 
