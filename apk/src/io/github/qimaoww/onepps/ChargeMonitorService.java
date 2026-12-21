@@ -342,11 +342,17 @@ public class ChargeMonitorService extends Service {
                                     double battV, double c1, double c2,
                                     double usbV, double usbP,
                                     double tempC, int soc, String proto, String profile) {
-        StringBuilder titleSb = new StringBuilder(charging ? "充电 " : "放电 ");
-        if (!Double.isNaN(pW)) {
-            titleSb.append(String.format(Locale.US, pW >= 10.0 ? "%.1fW" : "%.2fW", pW));
+        String protoDisplay = (proto != null && !proto.isEmpty() && !"未连接".equals(proto)) ? proto : "";
+        StringBuilder titleSb = new StringBuilder();
+        if (charging) {
+            titleSb.append(protoDisplay.isEmpty() ? "充电" : protoDisplay);
         } else {
-            titleSb.append("—");
+            titleSb.append("放电");
+        }
+        if (!Double.isNaN(pW)) {
+            titleSb.append(charging ? " · " : " ").append(String.format(Locale.US, pW >= 10.0 ? "%.1fW" : "%.2fW", pW));
+        } else {
+            titleSb.append(" —");
         }
         if (!Double.isNaN(curA)) {
             titleSb.append(" · ").append(String.format(Locale.US, "%+.2fA", curA));
@@ -356,7 +362,7 @@ public class ChargeMonitorService extends Service {
         }
         String title = titleSb.toString();
 
-        // Compact 1-line summary (collapsed notification): battery voltage + temp + key live metric
+        // Compact 1-line summary (collapsed notification): battery voltage + temp + USB/cell delta
         StringBuilder compact = new StringBuilder();
         if (!Double.isNaN(battV) && battV > 2.0) {
             compact.append("电压 ").append(String.format(Locale.US, "%.2fV", battV));
@@ -365,26 +371,16 @@ public class ChargeMonitorService extends Service {
             if (compact.length() > 0) compact.append(" · ");
             compact.append(String.format(Locale.US, "%.1f°C", tempC));
         }
-        if (charging) {
-            String shortProto = shortenProto(proto);
-            if (!shortProto.isEmpty()) {
-                if (compact.length() > 0) compact.append(" · ");
-                compact.append(shortProto);
-            }
-            if (profile != null && !profile.isEmpty()) {
-                if (compact.length() > 0) compact.append(" ");
-                compact.append(profile.replace(" ", ""));
-            } else if (!Double.isNaN(usbV) && usbV > 3.5) {
-                if (compact.length() > 0) compact.append(" · ");
-                compact.append("USB ").append(String.format(Locale.US, "%.2fV", usbV));
-            }
+        if (charging && !Double.isNaN(usbV) && usbV > 3.5) {
+            if (compact.length() > 0) compact.append(" · ");
+            compact.append("USB ").append(String.format(Locale.US, "%.2fV", usbV));
         } else if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
             if (compact.length() > 0) compact.append(" · ");
             compact.append(String.format(Locale.US, "Δ%.0fmV", Math.abs(c1 - c2) * 1000.0));
         }
         String content = compact.length() > 0 ? compact.toString() : "实时监测电池状态";
 
-        // Expanded live telemetry (BigTextStyle): pack & dual-cell voltages + temp (+ USB input while charging, or anomaly alert)
+        // Expanded live telemetry (BigTextStyle): pack & dual-cell voltages + temp (+ protocol & USB input while charging)
         StringBuilder line1 = new StringBuilder();
         if (!Double.isNaN(battV) && battV > 2.0) {
             line1.append("电池 ").append(String.format(Locale.US, "%.3fV", battV));
@@ -399,20 +395,15 @@ public class ChargeMonitorService extends Service {
 
         StringBuilder line2 = new StringBuilder();
         if (charging) {
+            line2.append("协议 ").append(protoDisplay.isEmpty() ? "标准充电" : protoDisplay);
             if (!Double.isNaN(usbV) && usbV > 3.5) {
-                line2.append("USB ").append(String.format(Locale.US, "%.2fV", usbV));
+                line2.append(" · USB ").append(String.format(Locale.US, "%.2fV", usbV));
                 if (!Double.isNaN(usbP) && usbP > 0.1) {
                     line2.append(" / ").append(String.format(Locale.US, usbP >= 10.0 ? "%.1fW" : "%.2fW", usbP));
                 }
             }
-            String shortProto = shortenProto(proto);
-            if (!shortProto.isEmpty()) {
-                if (line2.length() > 0) line2.append(" · ");
-                line2.append(shortProto);
-            }
             if (profile != null && !profile.isEmpty()) {
-                if (line2.length() > 0) line2.append(" ");
-                line2.append(profile);
+                line2.append(" · ").append(profile);
             }
         }
         if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
@@ -436,9 +427,12 @@ public class ChargeMonitorService extends Service {
             bigText = content;
         }
 
-        String subText = charging
-                ? (profile != null && !profile.isEmpty() ? profile : shortenProto(proto))
-                : (profile != null && !profile.isEmpty() ? profile : null);
+        String subText;
+        if (charging) {
+            subText = (profile != null && !profile.isEmpty()) ? profile : protoDisplay;
+        } else {
+            subText = (profile != null && !profile.isEmpty()) ? ("未连接 · " + profile) : "未连接";
+        }
 
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
