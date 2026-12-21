@@ -20,13 +20,15 @@ public final class ChargeArchiveStore {
     public static final int DEFAULT_MAX_ARCHIVES = 20;
     public static final int MIN_MAX_ARCHIVES = 1;
     public static final int MAX_MAX_ARCHIVES = 200;
+    public static final int CYCLE_COMPLETE_SOC = 90;
 
     private static final String PREF_NAME = "onepps_archive_cfg";
     private static final String KEY_MAX_ARCHIVES = "max_archives";
     private static final int MAX_SESSION_POINTS = 2400;
     private static final long SESSION_GAP_MS = 15L * 60L * 1000L;
-    private static final int AUTO_ARCHIVE_MIN_CHG_SAMPLES = 5;
-    private static final long AUTO_ARCHIVE_MIN_SPAN_MS = 12_000L;
+    private static final long COMPLETE_REOPEN_GAP_MS = 2L * 60L * 1000L;
+    private static final int AUTO_ARCHIVE_MIN_CHG_SAMPLES = 3;
+    private static final long AUTO_ARCHIVE_MIN_SPAN_MS = 6_000L;
     private static final int UNPLUG_DEBOUNCE_SAMPLES = 3;
 
     public static final class Sample {
@@ -78,6 +80,7 @@ public final class ChargeArchiveStore {
         public final double peakUsbPower;
         public final double whAdded;
         public final double latestCellV;
+        public final long activeDurationMs;
         public final int sampleCount;
         public final String protocol;
         public final String profile;
@@ -87,7 +90,8 @@ public final class ChargeArchiveStore {
                            double peakPower, double avgPower, double peakCurrent, double avgCurrent,
                            double peakTemp, double avgTemp, double startTemp,
                            double maxUsbV, double peakUsbPower, double whAdded, double latestCellV,
-                           int sampleCount, String protocol, String profile, boolean chargingSession) {
+                           long activeDurationMs, int sampleCount,
+                           String protocol, String profile, boolean chargingSession) {
             this.id = id;
             this.startTs = startTs;
             this.endTs = endTs;
@@ -104,10 +108,15 @@ public final class ChargeArchiveStore {
             this.peakUsbPower = peakUsbPower;
             this.whAdded = whAdded;
             this.latestCellV = latestCellV;
+            this.activeDurationMs = activeDurationMs;
             this.sampleCount = sampleCount;
             this.protocol = protocol != null ? protocol : "";
             this.profile = profile != null ? profile : "";
             this.chargingSession = chargingSession;
+        }
+
+        public long effectiveDurationMs() {
+            return activeDurationMs > 0 ? activeDurationMs : Math.max(0L, endTs - startTs);
         }
 
         JSONObject toJson() throws Exception {
@@ -128,6 +137,7 @@ public final class ChargeArchiveStore {
             o.put("peakUsbPower", safeNum(peakUsbPower));
             o.put("whAdded", safeNum(whAdded));
             o.put("latestCellV", safeNum(latestCellV));
+            o.put("activeDurationMs", activeDurationMs);
             o.put("sampleCount", sampleCount);
             o.put("protocol", protocol);
             o.put("profile", profile);
@@ -140,15 +150,17 @@ public final class ChargeArchiveStore {
         }
 
         static SessionMeta fromJson(JSONObject o) {
+            long startTs = o.optLong("startTs", 0L);
+            long endTs = o.optLong("endTs", 0L);
             double avgT = o.has("avgTemp") ? o.optDouble("avgTemp", Double.NaN) : Double.NaN;
             double stT = o.has("startTemp") ? o.optDouble("startTemp", Double.NaN) : Double.NaN;
             double pUsb = o.has("peakUsbPower") ? o.optDouble("peakUsbPower", Double.NaN) : Double.NaN;
             double wh = o.optDouble("whAdded", 0.0);
             double cellV = o.has("latestCellV") ? o.optDouble("latestCellV", Double.NaN) : Double.NaN;
+            long actDur = o.has("activeDurationMs") ? o.optLong("activeDurationMs", 0L) : Math.max(0L, endTs - startTs);
             return new SessionMeta(
                     o.optLong("id", 0L),
-                    o.optLong("startTs", 0L),
-                    o.optLong("endTs", 0L),
+                    startTs, endTs,
                     o.optInt("startSoc", -1),
                     o.optInt("endSoc", -1),
                     o.optDouble("peakPower", 0.0),
@@ -159,6 +171,7 @@ public final class ChargeArchiveStore {
                     avgT, stT,
                     o.optDouble("maxUsbV", 0.0),
                     pUsb, wh, cellV,
+                    actDur,
                     o.optInt("sampleCount", 0),
                     o.optString("protocol", ""),
                     o.optString("profile", ""),
@@ -192,6 +205,8 @@ public final class ChargeArchiveStore {
     private String liveProtocol = "";
     private String liveProfile = "";
     private int liveChgSamples = 0;
+    private int liveMaxChgSoc = -1;
+    private boolean livePausedUnplugged = false;
     private int consecutiveDischarging = 0;
 
     private ChargeArchiveStore(Context ctx) {
@@ -255,23 +270,27 @@ public final class ChargeArchiveStore {
             return;
         }
         Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, charging, usbPower, cellV);
+        boolean changed = false;
         synchronized (this) {
-            boolean hadLive = !livePoints.isEmpty();
-            Sample last = hadLive ? livePoints.get(livePoints.size() - 1) : null;
-
-            // Time gap > 15 min: archive completed charging session if qualified, then start clean
-            if (last != null && (ts - last.ts > SESSION_GAP_MS || ts < last.ts)) {
-                autoArchiveLiveIfQualifiedLocked();
-                resetLiveLocked();
-                last = null;
-            }
+            Sample last = livePoints.isEmpty() ? null : livePoints.get(livePoints.size() - 1);
 
             if (charging) {
                 consecutiveDischarging = 0;
-                // Transition from pure discharging history to a fresh charging run
+                // If an earlier cycle ALREADY reached 90%+ and then had a break (>2m), archive it & start a fresh cycle!
+                if (liveChgSamples > 0 && liveMaxChgSoc >= CYCLE_COMPLETE_SOC
+                        && last != null && (ts - last.ts > COMPLETE_REOPEN_GAP_MS || ts < last.ts)) {
+                    autoArchiveLiveIfQualifiedLocked();
+                    resetLiveLocked();
+                    last = null;
+                }
+                // Transition from pure pre-charge discharge preview to a fresh 0-100 charging cycle
                 if (liveChgSamples == 0 && !livePoints.isEmpty()) {
                     resetLiveLocked();
                     last = null;
+                }
+                livePausedUnplugged = false;
+                if (soc >= 0 && soc > liveMaxChgSoc) {
+                    liveMaxChgSoc = soc;
                 }
                 if (protocol != null && !protocol.isEmpty() && !"未连接".equals(protocol)) {
                     liveProtocol = protocol;
@@ -279,29 +298,67 @@ public final class ChargeArchiveStore {
                 if (profile != null && !profile.isEmpty()) {
                     liveProfile = profile;
                 }
+                if (last != null && ts - last.ts < 800L && ts >= last.ts) {
+                    livePoints.set(livePoints.size() - 1, next);
+                } else {
+                    livePoints.add(next);
+                    liveChgSamples++;
+                    if (livePoints.size() > MAX_SESSION_POINTS) {
+                        compressOldestHalfLocked();
+                    }
+                }
+                saveLiveLocked();
+                changed = true;
             } else {
+                // Discharging / unplugged
                 if (liveChgSamples > 0) {
                     consecutiveDischarging++;
-                    if (consecutiveDischarging >= UNPLUG_DEBOUNCE_SAMPLES) {
-                        autoArchiveLiveIfQualifiedLocked();
+                    boolean longBreak = last != null && (ts - last.ts > COMPLETE_REOPEN_GAP_MS || ts < last.ts);
+                    if (liveMaxChgSoc >= CYCLE_COMPLETE_SOC) {
+                        // 0-100 cycle reached 90%+! Once unplug is confirmed, archive & start a brand-new cycle
+                        if (consecutiveDischarging >= UNPLUG_DEBOUNCE_SAMPLES || longBreak) {
+                            autoArchiveLiveIfQualifiedLocked();
+                            resetLiveLocked();
+                            livePoints.add(next);
+                            saveLiveLocked();
+                            changed = true;
+                        }
+                    } else {
+                        // Below 90%: DO NOT archive and DO NOT reset! Pause charging cycle until plugged back in
+                        if (!livePausedUnplugged) {
+                            livePausedUnplugged = true;
+                            saveLiveLocked();
+                            changed = true;
+                        }
+                    }
+                } else {
+                    // Pure discharging preview before any charging cycle starts
+                    if (last != null && (ts - last.ts > SESSION_GAP_MS || ts < last.ts)) {
                         resetLiveLocked();
                         last = null;
                     }
+                    if (last != null && ts - last.ts < 800L && ts >= last.ts) {
+                        livePoints.set(livePoints.size() - 1, next);
+                    } else {
+                        livePoints.add(next);
+                        if (livePoints.size() > MAX_SESSION_POINTS) {
+                            compressOldestHalfLocked();
+                        }
+                    }
+                    saveLiveLocked();
+                    changed = true;
                 }
             }
-
-            if (last != null && ts - last.ts < 800L) {
-                livePoints.set(livePoints.size() - 1, next);
-            } else {
-                livePoints.add(next);
-                if (charging) liveChgSamples++;
-                if (livePoints.size() > MAX_SESSION_POINTS) {
-                    compressOldestHalfLocked();
-                }
-            }
-            saveLiveLocked();
         }
-        notifyListeners();
+        if (changed) notifyListeners();
+    }
+
+    public synchronized boolean isCyclePaused() {
+        return liveChgSamples > 0 && livePausedUnplugged;
+    }
+
+    public synchronized int getLiveMaxChgSoc() {
+        return liveMaxChgSoc;
     }
 
     public synchronized SessionMeta archiveCurrentNow() {
@@ -372,9 +429,10 @@ public final class ChargeArchiveStore {
         if (liveChgSamples < AUTO_ARCHIVE_MIN_CHG_SAMPLES || livePoints.size() < AUTO_ARCHIVE_MIN_CHG_SAMPLES) {
             return;
         }
-        long span = livePoints.get(livePoints.size() - 1).ts - livePoints.get(0).ts;
-        if (span < AUTO_ARCHIVE_MIN_SPAN_MS) return;
-        // Trim trailing non-charging debounce points before archiving
+        if (liveMaxChgSoc < CYCLE_COMPLETE_SOC) {
+            return;
+        }
+        // Trim any stray non-charging tail points before archiving
         int end = livePoints.size();
         while (end > 2 && !livePoints.get(end - 1).charging) {
             end--;
@@ -382,6 +440,7 @@ public final class ChargeArchiveStore {
         List<Sample> slice = new ArrayList<>(livePoints.subList(0, end));
         if (slice.size() < AUTO_ARCHIVE_MIN_CHG_SAMPLES) return;
         SessionMeta meta = buildMeta(slice, liveProtocol, liveProfile, true);
+        if (meta.effectiveDurationMs() < AUTO_ARCHIVE_MIN_SPAN_MS && slice.size() < 5) return;
         writeArchiveLocked(meta, slice);
     }
 
@@ -404,7 +463,7 @@ public final class ChargeArchiveStore {
                 meta.peakPower, meta.avgPower, meta.peakCurrent, meta.avgCurrent,
                 meta.peakTemp, meta.avgTemp, meta.startTemp,
                 meta.maxUsbV, meta.peakUsbPower, meta.whAdded, meta.latestCellV,
-                meta.sampleCount, meta.protocol, meta.profile, meta.chargingSession);
+                meta.activeDurationMs, meta.sampleCount, meta.protocol, meta.profile, meta.chargingSession);
         writeSamplesFile(sessionFile(finalMeta.id), pts);
         archives.add(0, finalMeta);
         pruneArchivesLocked(getMaxArchives());
@@ -427,6 +486,8 @@ public final class ChargeArchiveStore {
         liveProtocol = "";
         liveProfile = "";
         liveChgSamples = 0;
+        liveMaxChgSoc = -1;
+        livePausedUnplugged = false;
         consecutiveDischarging = 0;
     }
 
@@ -463,6 +524,7 @@ public final class ChargeArchiveStore {
         double peakUsbPower = Double.NaN;
         double latestCellV = Double.NaN;
         double whAdded = 0.0;
+        long activeDurationMs = 0L;
 
         Sample prev = null;
         for (Sample s : pts) {
@@ -504,11 +566,14 @@ public final class ChargeArchiveStore {
             } else if (!Double.isNaN(s.vbat) && s.vbat > 2.0) {
                 latestCellV = s.vbat > 5.5 ? (s.vbat / 2.0) : s.vbat;
             }
-            if (prev != null && !Double.isNaN(prev.power) && !Double.isNaN(s.power)) {
+            if (prev != null) {
                 long dtMs = s.ts - prev.ts;
                 if (dtMs > 0 && dtMs <= 60_000L) {
-                    if (!chargingSession || prev.charging || s.charging) {
-                        whAdded += ((prev.power + s.power) * 0.5) * (dtMs / 3_600_000.0);
+                    activeDurationMs += dtMs;
+                    if (!Double.isNaN(prev.power) && !Double.isNaN(s.power)) {
+                        if (!chargingSession || prev.charging || s.charging) {
+                            whAdded += ((prev.power + s.power) * 0.5) * (dtMs / 3_600_000.0);
+                        }
                     }
                 }
             }
@@ -524,7 +589,7 @@ public final class ChargeArchiveStore {
                 peakPower, avgPower, peakCur, avgCur,
                 peakTemp, avgTemp, startTemp,
                 maxUsbV, peakUsbPower, whAdded, latestCellV,
-                pts.size(), protocol, profile, chargingSession
+                activeDurationMs, pts.size(), protocol, profile, chargingSession
         );
     }
 
@@ -563,26 +628,47 @@ public final class ChargeArchiveStore {
     private void loadLive() {
         List<Sample> loaded = readSamplesFile(liveFile);
         if (loaded.isEmpty()) return;
+        loadLiveMeta();
+        int chg = 0;
+        int maxSoc = liveMaxChgSoc;
+        for (Sample s : loaded) {
+            if (s.charging) {
+                chg++;
+                if (s.soc >= 0 && s.soc > maxSoc) maxSoc = s.soc;
+            }
+        }
         long now = System.currentTimeMillis();
         Sample tail = loaded.get(loaded.size() - 1);
-        if (now - tail.ts > SESSION_GAP_MS || tail.ts > now + 60_000L) {
-            // If old unarchived live session was a real charge, preserve it!
-            int chg = 0;
-            for (Sample s : loaded) if (s.charging) chg++;
-            if (chg >= AUTO_ARCHIVE_MIN_CHG_SAMPLES && tail.ts - loaded.get(0).ts >= AUTO_ARCHIVE_MIN_SPAN_MS) {
-                loadLiveMeta();
-                SessionMeta m = buildMeta(loaded, liveProtocol, liveProfile, true);
-                writeArchiveLocked(m, loaded);
+
+        if (chg > 0) {
+            // Charging cycle: ONLY archive & reset if it already reached 90%+ and is no longer actively charging!
+            if (maxSoc >= CYCLE_COMPLETE_SOC && (now - tail.ts > COMPLETE_REOPEN_GAP_MS || !tail.charging)) {
+                livePoints.addAll(loaded);
+                liveChgSamples = chg;
+                liveMaxChgSoc = maxSoc;
+                autoArchiveLiveIfQualifiedLocked();
+                resetLiveLocked();
+                saveLiveLocked();
+                return;
             }
+            // Otherwise (< 90% or still charging): preserve the ongoing 0-100 cycle intact across restarts!
+            livePoints.addAll(loaded);
+            liveChgSamples = chg;
+            liveMaxChgSoc = maxSoc;
+            if (now - tail.ts > 15_000L) livePausedUnplugged = true;
+            return;
+        }
+
+        // Pure discharge preview: drop if stale (> 15 min)
+        if (now - tail.ts > SESSION_GAP_MS || tail.ts > now + 60_000L) {
             resetLiveLocked();
             saveLiveLocked();
             return;
         }
-        loadLiveMeta();
         livePoints.addAll(loaded);
-        int chg = 0;
-        for (Sample s : livePoints) if (s.charging) chg++;
-        liveChgSamples = chg;
+        liveChgSamples = 0;
+        liveMaxChgSoc = -1;
+        livePausedUnplugged = false;
     }
 
     private void loadLiveMeta() {
@@ -591,6 +677,8 @@ public final class ChargeArchiveStore {
             JSONObject o = new JSONObject(readText(liveMetaFile));
             liveProtocol = o.optString("protocol", "");
             liveProfile = o.optString("profile", "");
+            liveMaxChgSoc = o.optInt("maxChgSoc", -1);
+            livePausedUnplugged = o.optBoolean("pausedUnplugged", false);
         } catch (Exception ignored) {}
     }
 
@@ -600,6 +688,8 @@ public final class ChargeArchiveStore {
             JSONObject o = new JSONObject();
             o.put("protocol", liveProtocol);
             o.put("profile", liveProfile);
+            o.put("maxChgSoc", liveMaxChgSoc);
+            o.put("pausedUnplugged", livePausedUnplugged);
             writeTextAtomic(liveMetaFile, o.toString());
         } catch (Exception ignored) {}
     }

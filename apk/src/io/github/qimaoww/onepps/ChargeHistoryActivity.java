@@ -1043,12 +1043,16 @@ public class ChargeHistoryActivity extends Activity
         }
 
         ChargeArchiveStore.Sample last = pts.get(pts.size() - 1);
-        boolean chargingNow = isLive ? last.charging : m.chargingSession;
+        boolean cyclePaused = isLive && store.isCyclePaused();
+        boolean chargingNow = isLive ? (last.charging && !cyclePaused) : m.chargingSession;
 
-        // 1. Status bar (State + short crisp protocol/profile badge + time range)
+        // 1. Status bar (State + short crisp protocol/profile badge + active duration)
         if (!isLive) {
             setStatusDot(Color.parseColor("#FFD479"));
             scopeStateText.setText("存档");
+        } else if (cyclePaused) {
+            setStatusDot(Color.parseColor("#FFD479"));
+            scopeStateText.setText("待续充");
         } else if (chargingNow) {
             setStatusDot(pal.meterMint);
             scopeStateText.setText("充电中");
@@ -1065,7 +1069,7 @@ public class ChargeHistoryActivity extends Activity
             scopeProtoPill.setVisibility(View.GONE);
         }
 
-        String durStr = formatElapsedCompact(Math.max(0L, m.endTs - m.startTs));
+        String durStr = formatElapsedCompact(m.effectiveDurationMs());
         scopeMeta.setText(formatTimeRange(m.startTs, m.endTs) + " · " + durStr);
 
         // 2. Hero Live Baseline (shows LIVE real-time values when live; PEAK summary when archive)
@@ -1160,9 +1164,9 @@ public class ChargeHistoryActivity extends Activity
             return;
         }
         ChargeArchiveStore.Sample s = pts.get(scrubIndex);
-        long t0 = pts.get(0).ts;
+        long activeMs = computeActiveElapsedMs(pts, scrubIndex);
         StringBuilder sb = new StringBuilder();
-        sb.append(formatElapsedCompact(Math.max(0L, s.ts - t0)));
+        sb.append(formatElapsedCompact(activeMs));
         if (!Double.isNaN(s.power)) sb.append(" · ").append(fmtWCompact(s.power));
         if (!Double.isNaN(s.current)) sb.append(" · ").append(fmtACompact(s.current));
         if (!Double.isNaN(s.temp)) sb.append(" · ").append(String.format(Locale.US, "%.1f°C", s.temp));
@@ -1405,12 +1409,11 @@ public class ChargeHistoryActivity extends Activity
     }
 
     private static String buildArchiveSubline(ChargeArchiveStore.SessionMeta m) {
-        String dur = formatElapsedCompact(Math.max(0L, m.endTs - m.startTs));
+        String dur = formatElapsedCompact(m.effectiveDurationMs());
         StringBuilder sb = new StringBuilder();
         sb.append(dur);
         if (m.startSoc >= 0 && m.endSoc >= 0) {
-            int delta = m.endSoc - m.startSoc;
-            sb.append(" · ").append(delta >= 0 ? "+" : "").append(delta).append("%");
+            sb.append(" · ").append(m.startSoc).append("→").append(m.endSoc).append("%");
         }
         String wh = formatWh(m.whAdded, m.chargingSession);
         if (!"—".equals(wh)) sb.append(" · ").append(wh);
@@ -1430,6 +1433,17 @@ public class ChargeHistoryActivity extends Activity
         String a = hm.format(new Date(startTs));
         String b = hm.format(new Date(endTs));
         return a.equals(b) ? a : (a + "~" + b);
+    }
+
+    private static long computeActiveElapsedMs(List<ChargeArchiveStore.Sample> pts, int upToIndex) {
+        if (pts == null || pts.size() < 2 || upToIndex <= 0) return 0L;
+        int end = Math.min(upToIndex, pts.size() - 1);
+        long sum = 0L;
+        for (int i = 1; i <= end; i++) {
+            long dt = pts.get(i).ts - pts.get(i - 1).ts;
+            if (dt > 0 && dt <= 60_000L) sum += dt;
+        }
+        return sum > 0L ? sum : Math.max(0L, pts.get(end).ts - pts.get(0).ts);
     }
 
     private static String formatElapsedCompact(long ms) {
@@ -1967,10 +1981,9 @@ public class ChargeHistoryActivity extends Activity
                 }
             }
 
-            // Bottom elapsed timeline ticks
+            // Bottom active-elapsed timeline ticks (excludes long unplugged mid-cycle pauses!)
             float ty = h - d * 3f;
-            long t0 = viewSamples.get(0).ts;
-            long totalMs = Math.max(0L, viewSamples.get(n - 1).ts - t0);
+            long totalMs = computeActiveElapsedMs(viewSamples, n - 1);
             int tickCount = (n >= 4 && totalMs >= 4000L) ? 5 : 2;
             for (int ti = 0; ti < tickCount; ti++) {
                 float frac = ti / (float) Math.max(1, tickCount - 1);
@@ -2294,8 +2307,7 @@ public class ChargeHistoryActivity extends Activity
             }
 
             float ty = h - d * 3f;
-            long t0 = samples.get(0).ts;
-            long totalMs = Math.max(0L, samples.get(n - 1).ts - t0);
+            long totalMs = computeActiveElapsedMs(samples, n - 1);
             int tickCount = (n >= 4 && totalMs >= 4000L) ? 5 : 2;
             for (int ti = 0; ti < tickCount; ti++) {
                 float frac = ti / (float) Math.max(1, tickCount - 1);
