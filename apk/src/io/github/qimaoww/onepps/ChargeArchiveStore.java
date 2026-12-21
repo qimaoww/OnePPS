@@ -562,8 +562,37 @@ public final class ChargeArchiveStore {
         notifyListeners();
     }
 
+    public synchronized void clearArchivesByType(boolean chargingSession) {
+        List<SessionMeta> kept = new ArrayList<>();
+        for (SessionMeta m : archives) {
+            if (m.chargingSession == chargingSession) {
+                File f = sessionFile(m.id);
+                if (f.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            } else {
+                kept.add(m);
+            }
+        }
+        archives.clear();
+        archives.addAll(kept);
+        saveIndexLocked();
+        notifyListeners();
+    }
+
     public synchronized List<SessionMeta> getArchives() {
         return new ArrayList<>(archives);
+    }
+
+    public synchronized List<SessionMeta> getArchives(boolean chargingSession) {
+        List<SessionMeta> out = new ArrayList<>();
+        for (SessionMeta m : archives) {
+            if (m.chargingSession == chargingSession) {
+                out.add(m);
+            }
+        }
+        return out;
     }
 
     public synchronized List<Sample> loadArchiveSamples(long id) {
@@ -612,15 +641,32 @@ public final class ChargeArchiveStore {
         saveIndexLocked();
     }
 
+    // Prune charging and discharging archives independently (up to maxKeep each) so they never crowd each other out
     private void pruneArchivesLocked(int maxKeep) {
-        while (archives.size() > maxKeep) {
-            SessionMeta removed = archives.remove(archives.size() - 1);
-            File f = sessionFile(removed.id);
-            if (f.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
+        int chgSeen = 0;
+        int disSeen = 0;
+        List<SessionMeta> kept = new ArrayList<>(archives.size());
+        for (SessionMeta m : archives) {
+            boolean keep;
+            if (m.chargingSession) {
+                chgSeen++;
+                keep = chgSeen <= maxKeep;
+            } else {
+                disSeen++;
+                keep = disSeen <= maxKeep;
+            }
+            if (keep) {
+                kept.add(m);
+            } else {
+                File f = sessionFile(m.id);
+                if (f.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
             }
         }
+        archives.clear();
+        archives.addAll(kept);
     }
 
     private void resetLiveChargeLocked() {

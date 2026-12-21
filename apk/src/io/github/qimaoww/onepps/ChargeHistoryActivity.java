@@ -66,6 +66,8 @@ public class ChargeHistoryActivity extends Activity
 
     private int mode = MODE_POWER;
     private long selectedArchiveId = SEL_LIVE_AUTO; // <0 = live (auto / charge / discharge)
+    private boolean archiveTabCharging = true;
+    private boolean archiveTabUserPinned = false;
     private boolean isResumed = false;
     private boolean showOverlayCap = false;
     private boolean showOverlayVolt = false;
@@ -107,6 +109,8 @@ public class ChargeHistoryActivity extends Activity
     private TextView archiveHeaderTitle;
     private TextView archiveNowBtn;
     private TextView clearArchivesBtn;
+    private TextView archiveTabChargeBtn;
+    private TextView archiveTabDischargeBtn;
     private TextView keepAliveStatusTag;
     private TextView batteryWhitelistBtn;
     private KeepAliveSwitchView keepAliveSwitch;
@@ -857,16 +861,12 @@ public class ChargeHistoryActivity extends Activity
         archiveNowBtn.setPadding(dp(10), 0, dp(10), 0);
         archiveNowBtn.setBackground(roundedBox(pal.tint, 9));
         archiveNowBtn.setOnClickListener(v -> {
-            ChargeArchiveStore.SessionMeta saved;
-            if (selectedArchiveId == SEL_LIVE_CHARGE) {
-                saved = store.archiveLiveChargeNow();
-            } else if (selectedArchiveId == SEL_LIVE_DISCHARGE) {
-                saved = store.archiveLiveDischargeNow();
-            } else {
-                saved = store.archiveCurrentNow();
-            }
+            ChargeArchiveStore.SessionMeta saved = archiveTabCharging
+                    ? store.archiveLiveChargeNow()
+                    : store.archiveLiveDischargeNow();
             if (saved != null) {
-                showToast("已存档（" + store.getArchives().size() + "/" + store.getMaxArchives() + "）");
+                int cnt = store.getArchives(archiveTabCharging).size();
+                showToast((archiveTabCharging ? "已存档充电" : "已存档耗电") + "（" + cnt + "/" + store.getMaxArchives() + "）");
             } else {
                 showToast("采样点不足");
             }
@@ -888,6 +888,46 @@ public class ChargeHistoryActivity extends Activity
         hdr.addView(clearArchivesBtn, clLp);
 
         card.addView(hdr);
+
+        // Clean 2-segment switch strictly separating Charging vs Discharging records
+        LinearLayout segWrap = new LinearLayout(this);
+        segWrap.setOrientation(LinearLayout.HORIZONTAL);
+        segWrap.setPadding(dp(3), dp(3), dp(3), dp(3));
+        segWrap.setBackground(roundedBox(pal.inset, 12));
+        LinearLayout.LayoutParams swWrapLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        swWrapLp.topMargin = dp(10);
+
+        archiveTabChargeBtn = new TextView(this);
+        archiveTabChargeBtn.setText("充电记录");
+        archiveTabChargeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        archiveTabChargeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        archiveTabChargeBtn.setGravity(Gravity.CENTER);
+        archiveTabChargeBtn.setSingleLine(true);
+        archiveTabChargeBtn.setOnClickListener(v -> {
+            archiveTabUserPinned = true;
+            archiveTabCharging = true;
+            selectedArchiveId = SEL_LIVE_CHARGE;
+            refreshView();
+        });
+        segWrap.addView(archiveTabChargeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        archiveTabDischargeBtn = new TextView(this);
+        archiveTabDischargeBtn.setText("耗电记录");
+        archiveTabDischargeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        archiveTabDischargeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        archiveTabDischargeBtn.setGravity(Gravity.CENTER);
+        archiveTabDischargeBtn.setSingleLine(true);
+        archiveTabDischargeBtn.setOnClickListener(v -> {
+            archiveTabUserPinned = true;
+            archiveTabCharging = false;
+            selectedArchiveId = SEL_LIVE_DISCHARGE;
+            refreshView();
+        });
+        LinearLayout.LayoutParams dTabLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        dTabLp.leftMargin = dp(3);
+        segWrap.addView(archiveTabDischargeBtn, dTabLp);
+        card.addView(segWrap, swWrapLp);
 
         // Clean single-line Keep-Alive toggle row (zero nested card, zero redundant copy!)
         LinearLayout kaRow = new LinearLayout(this);
@@ -994,45 +1034,56 @@ public class ChargeHistoryActivity extends Activity
 
     private void refreshView() {
         int maxLim = store.getMaxArchives();
-        List<ChargeArchiveStore.SessionMeta> archives = store.getArchives();
+        if (!archiveTabUserPinned) {
+            archiveTabCharging = store.isLastSampleCharging();
+        }
+        List<ChargeArchiveStore.SessionMeta> chgArchives = store.getArchives(true);
+        List<ChargeArchiveStore.SessionMeta> disArchives = store.getArchives(false);
+        List<ChargeArchiveStore.SessionMeta> tabArchives = archiveTabCharging ? chgArchives : disArchives;
+
         topLimitBtn.setText("上限 " + maxLim);
-        archiveHeaderTitle.setText("充放电存档 · " + archives.size() + " / " + maxLim);
-        clearArchivesBtn.setVisibility(archives.isEmpty() ? View.GONE : View.VISIBLE);
+        archiveHeaderTitle.setText((archiveTabCharging ? "充电存档 · " : "耗电存档 · ") + tabArchives.size() + " / " + maxLim);
+        clearArchivesBtn.setVisibility(tabArchives.isEmpty() ? View.GONE : View.VISIBLE);
+
+        if (archiveTabChargeBtn != null && archiveTabDischargeBtn != null) {
+            archiveTabChargeBtn.setText("充电 (" + chgArchives.size() + ")");
+            archiveTabDischargeBtn.setText("耗电 (" + disArchives.size() + ")");
+            styleArchiveTab(archiveTabChargeBtn, archiveTabCharging);
+            styleArchiveTab(archiveTabDischargeBtn, !archiveTabCharging);
+        }
 
         ChargeArchiveStore.SessionMeta activeMeta = null;
         if (selectedArchiveId >= 0) {
-            for (ChargeArchiveStore.SessionMeta m : archives) {
+            for (ChargeArchiveStore.SessionMeta m : tabArchives) {
                 if (m.id == selectedArchiveId) {
                     activeMeta = m;
                     break;
                 }
             }
-            if (activeMeta == null) selectedArchiveId = SEL_LIVE_AUTO;
+            if (activeMeta == null) {
+                selectedArchiveId = archiveTabCharging ? SEL_LIVE_CHARGE : SEL_LIVE_DISCHARGE;
+            }
         }
 
         boolean isLive = (selectedArchiveId < 0);
         boolean viewingChargeLive;
         List<ChargeArchiveStore.Sample> pts;
-        if (selectedArchiveId == SEL_LIVE_CHARGE) {
+        if (selectedArchiveId == SEL_LIVE_CHARGE || (isLive && archiveTabCharging)) {
             viewingChargeLive = true;
             pts = store.getLiveChargeSamples();
             activeMeta = store.getLiveChargeSummary();
-        } else if (selectedArchiveId == SEL_LIVE_DISCHARGE) {
+        } else if (selectedArchiveId == SEL_LIVE_DISCHARGE || isLive) {
             viewingChargeLive = false;
             pts = store.getLiveDischargeSamples();
             activeMeta = store.getLiveDischargeSummary();
-        } else if (isLive) {
-            viewingChargeLive = store.isLastSampleCharging();
-            pts = store.getLiveSamples();
-            activeMeta = store.getLiveSummary();
         } else {
             viewingChargeLive = activeMeta.chargingSession;
             pts = store.loadArchiveSamples(selectedArchiveId);
         }
 
-        int archiveBtnCount = (selectedArchiveId == SEL_LIVE_CHARGE) ? store.getLiveChargeSamples().size()
-                : (selectedArchiveId == SEL_LIVE_DISCHARGE ? store.getLiveDischargeSamples().size()
-                : store.getLiveSamples().size());
+        int archiveBtnCount = archiveTabCharging
+                ? store.getLiveChargeSamples().size()
+                : store.getLiveDischargeSamples().size();
         archiveNowBtn.setAlpha(archiveBtnCount >= 2 ? 1.0f : 0.45f);
 
         boolean chargingCycle = activeMeta != null ? activeMeta.chargingSession : viewingChargeLive;
@@ -1044,7 +1095,17 @@ public class ChargeHistoryActivity extends Activity
         scopeCanvas.setData(pts, mode, chargingCycle);
         if (tempCanvas != null) tempCanvas.setData(pts, chargingCycle);
         syncScrub(-1);
-        renderArchiveList(archives);
+        renderArchiveList(tabArchives);
+    }
+
+    private void styleArchiveTab(TextView btn, boolean active) {
+        if (active) {
+            btn.setBackground(roundedBox(pal.blue, 9));
+            btn.setTextColor(Color.WHITE);
+        } else {
+            btn.setBackground(null);
+            btn.setTextColor(pal.muted);
+        }
     }
 
     private void renderHeaderAndMetrics(ChargeArchiveStore.SessionMeta m,
@@ -1218,85 +1279,59 @@ public class ChargeHistoryActivity extends Activity
     private void renderArchiveList(List<ChargeArchiveStore.SessionMeta> archives) {
         archiveRowsWrap.removeAllViews();
 
-        boolean curCharging = store.isLastSampleCharging();
-        ChargeArchiveStore.SessionMeta liveChg = store.getLiveChargeSummary();
-        ChargeArchiveStore.SessionMeta liveDis = store.getLiveDischargeSummary();
-
-        boolean selChg = (selectedArchiveId == SEL_LIVE_CHARGE)
-                || (selectedArchiveId == SEL_LIVE_AUTO && curCharging);
-        boolean selDis = (selectedArchiveId == SEL_LIVE_DISCHARGE)
-                || (selectedArchiveId == SEL_LIVE_AUTO && !curCharging);
-
-        if (curCharging) {
-            String chgTitle = "当前充电 · 充电中";
+        boolean selLive = (selectedArchiveId < 0);
+        if (archiveTabCharging) {
+            ChargeArchiveStore.SessionMeta liveChg = store.getLiveChargeSummary();
+            boolean paused = store.isChargeCyclePaused();
+            String liveTitle = paused ? "当前充电 · 待续(<90%)" : "当前充电";
             addArchiveRow(
-                    chgTitle,
-                    liveChg == null ? "暂无采样" : buildArchiveSubline(liveChg),
-                    selChg ? "查看中" : "实时",
-                    selChg,
+                    liveTitle,
+                    liveChg == null ? "暂无充电采样" : buildArchiveSubline(liveChg),
+                    selLive ? "查看中" : "实时",
+                    selLive,
                     () -> {
+                        archiveTabUserPinned = true;
                         selectedArchiveId = SEL_LIVE_CHARGE;
                         refreshView();
                     },
                     null
             );
-            if (liveDis != null) {
-                addArchiveRow(
-                        "当前耗电 · 暂挂(<90%)",
-                        buildArchiveSubline(liveDis),
-                        selDis ? "查看中" : "查看",
-                        selDis,
-                        () -> {
-                            selectedArchiveId = SEL_LIVE_DISCHARGE;
-                            refreshView();
-                        },
-                        null
-                );
-            }
         } else {
-            String disTitle = "当前耗电 · 放电中";
+            ChargeArchiveStore.SessionMeta liveDis = store.getLiveDischargeSummary();
+            boolean paused = store.isDischargeCyclePaused();
+            String liveTitle = paused ? "当前耗电 · 暂挂(<90%)" : "当前耗电";
             addArchiveRow(
-                    disTitle,
-                    liveDis == null ? "暂无采样" : buildArchiveSubline(liveDis),
-                    selDis ? "查看中" : "实时",
-                    selDis,
+                    liveTitle,
+                    liveDis == null ? "暂无耗电采样" : buildArchiveSubline(liveDis),
+                    selLive ? "查看中" : "实时",
+                    selLive,
                     () -> {
+                        archiveTabUserPinned = true;
                         selectedArchiveId = SEL_LIVE_DISCHARGE;
                         refreshView();
                     },
                     null
             );
-            if (liveChg != null) {
-                addArchiveRow(
-                        "当前充电 · 待续(<90%)",
-                        buildArchiveSubline(liveChg),
-                        selChg ? "查看中" : "查看",
-                        selChg,
-                        () -> {
-                            selectedArchiveId = SEL_LIVE_CHARGE;
-                            refreshView();
-                        },
-                        null
-                );
-            }
         }
 
         for (final ChargeArchiveStore.SessionMeta m : archives) {
-            String kind = m.chargingSession ? "充电" : "耗电";
             String tag = buildShortBadge(m);
-            String title = kind + " · " + formatDateTime(m.startTs) + (tag.isEmpty() ? "" : (" · " + tag));
+            String title = formatDateTime(m.startTs) + (tag.isEmpty() ? "" : (" · " + tag));
             String sub = buildArchiveSubline(m);
             boolean sel = (selectedArchiveId == m.id);
             addArchiveRow(
                     title, sub, sel ? "查看中" : "查看",
                     sel,
                     () -> {
+                        archiveTabUserPinned = true;
                         selectedArchiveId = m.id;
                         refreshView();
                     },
                     () -> {
                         store.deleteArchive(m.id);
-                        if (selectedArchiveId == m.id) selectedArchiveId = SEL_LIVE_AUTO;
+                        if (selectedArchiveId == m.id) {
+                            selectedArchiveId = archiveTabCharging ? SEL_LIVE_CHARGE : SEL_LIVE_DISCHARGE;
+                        }
                         refreshView();
                     }
             );
@@ -1468,14 +1503,17 @@ public class ChargeHistoryActivity extends Activity
     }
 
     private void confirmClearAllArchives() {
+        final boolean targetCharging = archiveTabCharging;
+        int cnt = store.getArchives(targetCharging).size();
+        String kind = targetCharging ? "充电" : "耗电";
         OnePpsDialog.of(this, pal)
-                .title("清空历史存档")
-                .message("删除全部 " + store.getArchives().size() + " 条历史记录，不影响当前周期。")
+                .title("清空" + kind + "存档")
+                .message("删除全部 " + cnt + " 条历史" + kind + "记录，不影响当前周期。")
                 .negative("取消", null)
                 .positive("清空", OnePpsDialog.TONE_DANGER, () -> {
-                    selectedArchiveId = SEL_LIVE_AUTO;
-                    store.clearAllArchives();
-                    showToast("已清空");
+                    selectedArchiveId = targetCharging ? SEL_LIVE_CHARGE : SEL_LIVE_DISCHARGE;
+                    store.clearArchivesByType(targetCharging);
+                    showToast("已清空" + kind + "存档");
                 })
                 .show();
     }
