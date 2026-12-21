@@ -356,7 +356,7 @@ public class ChargeMonitorService extends Service {
         }
         String title = titleSb.toString();
 
-        // Compact 1-line summary (collapsed notification): battery voltage + temp + key context
+        // Compact 1-line summary (collapsed notification): battery voltage + temp + key live metric
         StringBuilder compact = new StringBuilder();
         if (!Double.isNaN(battV) && battV > 2.0) {
             compact.append("电压 ").append(String.format(Locale.US, "%.2fV", battV));
@@ -378,19 +378,13 @@ public class ChargeMonitorService extends Service {
                 if (compact.length() > 0) compact.append(" · ");
                 compact.append("USB ").append(String.format(Locale.US, "%.2fV", usbV));
             }
-        } else {
-            ChargeArchiveStore.SessionMeta disMeta = store.getLiveDischargeSummary();
-            if (disMeta != null && disMeta.startSoc >= 0 && disMeta.endSoc >= 0 && disMeta.startSoc != disMeta.endSoc) {
-                if (compact.length() > 0) compact.append(" · ");
-                compact.append("周期 ").append(disMeta.startSoc).append("→").append(disMeta.endSoc).append('%');
-            } else if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
-                if (compact.length() > 0) compact.append(" · ");
-                compact.append(String.format(Locale.US, "Δ%.0fmV", Math.abs(c1 - c2) * 1000.0));
-            }
+        } else if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
+            if (compact.length() > 0) compact.append(" · ");
+            compact.append(String.format(Locale.US, "Δ%.0fmV", Math.abs(c1 - c2) * 1000.0));
         }
         String content = compact.length() > 0 ? compact.toString() : "实时监测电池状态";
 
-        // Expanded 2-line rich telemetry (BigTextStyle): dual-cell voltages + USB input / cycle Wh
+        // Expanded live telemetry (BigTextStyle): pack & dual-cell voltages + temp (+ USB input while charging, or anomaly alert)
         StringBuilder line1 = new StringBuilder();
         if (!Double.isNaN(battV) && battV > 2.0) {
             line1.append("电池 ").append(String.format(Locale.US, "%.3fV", battV));
@@ -420,43 +414,17 @@ public class ChargeMonitorService extends Service {
                 if (line2.length() > 0) line2.append(" ");
                 line2.append(profile);
             }
-            ChargeArchiveStore.SessionMeta chgMeta = store.getLiveChargeSummary();
-            if (chgMeta != null) {
-                if (chgMeta.startSoc >= 0 && chgMeta.endSoc >= 0 && chgMeta.startSoc != chgMeta.endSoc) {
-                    if (line2.length() > 0) line2.append(" · ");
-                    line2.append(chgMeta.startSoc).append("→").append(chgMeta.endSoc).append('%');
-                }
-                if (chgMeta.whAdded >= 0.01) {
-                    if (line2.length() > 0) line2.append(" · ");
-                    line2.append(String.format(Locale.US, "+%.2fWh", chgMeta.whAdded));
-                }
+        }
+        if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
+            double diffMv = Math.abs(c1 - c2) * 1000.0;
+            double maxCell = Math.max(c1, c2);
+            if (maxCell >= 4.585) {
+                if (line2.length() > 0) line2.append(" · ");
+                line2.append(String.format(Locale.US, "⚠ 电芯过压 %.3fV", maxCell));
+            } else if (diffMv >= 120.0) {
+                if (line2.length() > 0) line2.append(" · ");
+                line2.append(String.format(Locale.US, "⚠ 压差 %.0fmV", diffMv));
             }
-        } else {
-            ChargeArchiveStore.SessionMeta disMeta = store.getLiveDischargeSummary();
-            if (disMeta != null && disMeta.startSoc >= 0 && disMeta.endSoc >= 0) {
-                line2.append("本周期 ");
-                if (disMeta.startSoc != disMeta.endSoc) {
-                    line2.append(disMeta.startSoc).append("→").append(disMeta.endSoc).append('%');
-                } else {
-                    line2.append(disMeta.endSoc).append('%');
-                }
-                if (disMeta.whAdded >= 0.01) {
-                    line2.append(" · ").append(String.format(Locale.US, "-%.2fWh", disMeta.whAdded));
-                }
-            }
-            if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
-                double diffMv = Math.abs(c1 - c2) * 1000.0;
-                double maxCell = Math.max(c1, c2);
-                if (maxCell >= 4.585) {
-                    if (line2.length() > 0) line2.append(" · ");
-                    line2.append(String.format(Locale.US, "⚠ 电芯过压 %.3fV", maxCell));
-                } else if (diffMv >= 120.0) {
-                    if (line2.length() > 0) line2.append(" · ");
-                    line2.append(String.format(Locale.US, "⚠ 压差 %.0fmV", diffMv));
-                }
-            }
-            if (line2.length() > 0) line2.append(" · ");
-            line2.append("存档 ").append(store.getArchives().size()).append('/').append(store.getMaxArchives());
         }
 
         String bigText;
