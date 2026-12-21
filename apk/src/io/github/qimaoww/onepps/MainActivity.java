@@ -1,7 +1,6 @@
 package io.github.qimaoww.onepps;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -533,17 +532,11 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         return btn;
     }
 
-    private int dialogTheme() {
-        return pal.dark
-                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
-                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
-    }
-
     private void showHelpDialog(String title, String message) {
-        new AlertDialog.Builder(this, dialogTheme())
-                .setTitle(title)
-                .setMessage(message)
-                .setPositiveButton("知道了", null)
+        OnePpsDialog.of(this, pal)
+                .title(title)
+                .message(message)
+                .positive("知道了", null)
                 .show();
     }
 
@@ -583,19 +576,20 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private void showRescueDialog() {
         final String cmds = "sh /data/adb/PJX110_PPS_KSU/rescue/restore_stock.sh check last\n"
                 + "sh /data/adb/PJX110_PPS_KSU/rescue/restore_stock.sh restore last";
-        String msg = "若刷写 DTBO 后无法开机，请在 Recovery 挂载 /data 后先检查备份，确认无误再恢复（卸载模块不会撤销已写入的 DTBO）：\n\n"
-                + cmds;
-        new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("启动失败恢复")
-                .setMessage(msg)
-                .setNeutralButton("复制命令", (d, w) -> {
+        String msg = "若刷写 DTBO 后无法开机，请在 Recovery 挂载 /data 后先检查备份，确认无误再恢复（卸载模块不会撤销已写入的 DTBO）：";
+        OnePpsDialog.of(this, pal)
+                .badge("Recovery 救援", OnePpsDialog.TONE_DANGER)
+                .title("启动失败恢复")
+                .message(msg)
+                .codeBlock(cmds)
+                .negative("复制命令", () -> {
                     ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                     if (cm != null) {
                         cm.setPrimaryClip(ClipData.newPlainText("OnePPS Rescue", cmds));
                         showFloatingToast("ok", "救援命令已复制");
                     }
                 })
-                .setPositiveButton("知道了", null)
+                .positive("知道了", null)
                 .show();
     }
 
@@ -1907,19 +1901,16 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
     private void showUpdateDialog(UpdateChecker.CheckResult info, boolean allowIgnore) {
         if (info == null || isFinishing() || isDestroyed()) return;
-        StringBuilder msg = new StringBuilder();
-        msg.append("当前版本：").append(info.currentVersion).append('\n');
-        msg.append("最新版本：").append(info.latestTag);
-        if (info.notes != null && !info.notes.isEmpty()) {
-            msg.append("\n\n").append(info.notes);
-        }
-        AlertDialog.Builder b = new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("发现新版本 " + info.latestTag)
-                .setMessage(msg.toString())
-                .setNegativeButton("稍后", null)
-                .setPositiveButton("前往下载", (d, w) -> openReleaseUrl(info.htmlUrl));
+        OnePpsDialog dlg = OnePpsDialog.of(this, pal)
+                .badge(info.currentVersion + "  →  " + info.latestTag, OnePpsDialog.TONE_ACCENT)
+                .title("发现新版本")
+                .message(info.notes != null && !info.notes.isEmpty()
+                        ? info.notes
+                        : "已有新版 OnePPS 发布，建议更新以获取最新修复与优化。")
+                .negative("稍后", null)
+                .positive("前往下载", () -> openReleaseUrl(info.htmlUrl));
         if (allowIgnore) {
-            b.setNeutralButton("忽略此版本", (d, w) -> {
+            dlg.tertiary("忽略此版本启动提醒", () -> {
                 getSharedPreferences(PREF_UPDATE, MODE_PRIVATE)
                         .edit()
                         .putString(KEY_IGNORED_TAG, info.latestTag)
@@ -1927,7 +1918,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 showFloatingToast("ok", "已忽略 " + info.latestTag + " 启动提醒");
             });
         }
-        b.show();
+        dlg.show();
     }
 
     private void openReleaseUrl(String url) {
@@ -2184,18 +2175,20 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private void onDtboFullClicked() {
         if (busy || dtboBusy || lastDtboState == null) return;
         if (lastDtboState.canSelectStatic) {
-            new AlertDialog.Builder(this, dialogTheme())
-                    .setTitle("使用内置全分区模式")
-                    .setMessage("校验当前槽的原厂、33W 和 55W 内置镜像。仅记录选择，不写入分区。")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("选择全分区", (d, w) -> runDtboAction("dtbo_mode", "select_static", "正在校验内置镜像…", "已切换全分区模式"))
+            OnePpsDialog.of(this, pal)
+                    .badge("DTBO 管理", OnePpsDialog.TONE_ACCENT)
+                    .title("使用内置全分区模式")
+                    .message("校验当前槽的原厂、33W 和 55W 内置镜像。仅记录选择，不写入分区。")
+                    .negative("取消", null)
+                    .positive("选择全分区", () -> runDtboAction("dtbo_mode", "select_static", "正在校验内置镜像…", "已切换全分区模式"))
                     .show();
         } else if (lastDtboState.canPromote) {
-            new AlertDialog.Builder(this, dialogTheme())
-                    .setTitle("切换全分区模式")
-                    .setMessage("重新生成并校验三个完整镜像。仅切换管理模式，不写入分区。")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("确认切换", (d, w) -> runDtboAction("dtbo_mode", "promote", "正在生成并校验全分区镜像…", "已切换全分区模式"))
+            OnePpsDialog.of(this, pal)
+                    .badge("DTBO 管理", OnePpsDialog.TONE_ACCENT)
+                    .title("切换全分区模式")
+                    .message("重新生成并校验三个完整镜像。仅切换管理模式，不写入分区。")
+                    .negative("取消", null)
+                    .positive("确认切换", () -> runDtboAction("dtbo_mode", "promote", "正在生成并校验全分区镜像…", "已切换全分区模式"))
                     .show();
         }
     }
@@ -2205,18 +2198,20 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         if (lastDtboState.canEnable) {
             String msg = (lastDtboState.otaPatch ? "仅为 OTA 换入的新原厂 DTBO 启用补丁。" : "")
                     + "检测驱动、DTBO 与 AVB，并保存精确原厂备份和救援快照。本操作不写入分区。";
-            new AlertDialog.Builder(this, dialogTheme())
-                    .setTitle("启用补丁模式")
-                    .setMessage(msg)
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("检测并启用", (d, w) -> runDtboAction("dtbo_mode", "enable", "正在检测补丁并备份原厂 DTBO…", "已启用补丁模式"))
+            OnePpsDialog.of(this, pal)
+                    .badge("DTBO 补丁", OnePpsDialog.TONE_ACCENT)
+                    .title("启用补丁模式")
+                    .message(msg)
+                    .negative("取消", null)
+                    .positive("检测并启用", () -> runDtboAction("dtbo_mode", "enable", "正在检测补丁并备份原厂 DTBO…", "已启用补丁模式"))
                     .show();
         } else if (lastDtboState.canRecheck) {
-            new AlertDialog.Builder(this, dialogTheme())
-                    .setTitle("重新检测补丁")
-                    .setMessage("重新检测驱动、DTBO 与 AVB 资源。本操作不写入分区。")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("重新检测", (d, w) -> runDtboAction("dtbo_mode", "recheck", "正在重新检测补丁…", "补丁检测完成"))
+            OnePpsDialog.of(this, pal)
+                    .badge("DTBO 补丁", OnePpsDialog.TONE_ACCENT)
+                    .title("重新检测补丁")
+                    .message("重新检测驱动、DTBO 与 AVB 资源。本操作不写入分区。")
+                    .negative("取消", null)
+                    .positive("重新检测", () -> runDtboAction("dtbo_mode", "recheck", "正在重新检测补丁…", "补丁检测完成"))
                     .show();
         }
     }
@@ -2233,22 +2228,25 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 + ("pps55".equals(target) ? "• 55W 需支持 5A PPS 的充电器与线材\n" : "")
                 + "• 完成后需重启生效";
 
-        new AlertDialog.Builder(this, dialogTheme())
-                .setTitle(stock ? "确认恢复原厂 DTBO" : ("确认写入 " + pLabel + " DTBO"))
-                .setMessage(msg)
-                .setNegativeButton("取消", null)
-                .setPositiveButton(stock ? "恢复原厂" : "确认写入", (d, w) ->
-                        runDtboFlash(target, slot, pLabel))
+        OnePpsDialog.of(this, pal)
+                .badge(modeStr + " · 槽位 " + slot, stock ? OnePpsDialog.TONE_ACCENT : OnePpsDialog.TONE_DANGER)
+                .title(stock ? "确认恢复原厂 DTBO" : ("确认写入 " + pLabel + " DTBO"))
+                .message(msg)
+                .negative("取消", null)
+                .positive(stock ? "恢复原厂" : "确认写入",
+                        stock ? OnePpsDialog.TONE_ACCENT : OnePpsDialog.TONE_DANGER,
+                        () -> runDtboFlash(target, slot, pLabel))
                 .show();
     }
 
     private void confirmReboot() {
         if (busy || dtboBusy) return;
-        new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("立即重启设备")
-                .setMessage("重启后新写入的 DTBO 配置将立即生效，确认现在重启？")
-                .setNegativeButton("稍后手动重启", null)
-                .setPositiveButton("立即重启", (d, w) -> {
+        OnePpsDialog.of(this, pal)
+                .badge("需要重启生效", OnePpsDialog.TONE_DANGER)
+                .title("立即重启设备")
+                .message("重启后新写入的 DTBO 配置将立即生效，确认现在重启？")
+                .negative("稍后手动重启", null)
+                .positive("立即重启", OnePpsDialog.TONE_DANGER, () -> {
                     showFloatingToast("warn", "正在重启…");
                     final Context appCtx = getApplicationContext();
                     executor.execute(() -> RootShell.callCtl(appCtx, "reboot", ""));

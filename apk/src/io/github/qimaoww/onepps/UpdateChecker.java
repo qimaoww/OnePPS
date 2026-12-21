@@ -171,20 +171,26 @@ public final class UpdateChecker {
         for (String line : lines) {
             String t = line.trim();
             if (t.isEmpty()) continue;
+            boolean isHeading = t.startsWith("#");
             while (t.startsWith("#")) t = t.substring(1).trim();
             t = t.replace("**", "").replace("`", "");
+            if (t.isEmpty()) continue;
+            // Skip redundant top title ("OnePPS v1.2.1") and signature/checksum footer
+            if (isHeading && t.toLowerCase(Locale.US).startsWith("onepps v")) continue;
+            if (isHeading && (t.contains("签名") || t.contains("校验") || t.toLowerCase(Locale.US).contains("sha-256"))) break;
             if (t.startsWith("- ") || t.startsWith("* ")) {
                 t = "• " + t.substring(2).trim();
+            } else if (isHeading) {
+                t = "【" + t + "】";
             }
-            if (t.isEmpty()) continue;
             if (out.length() > 0) out.append('\n');
             out.append(t);
             count++;
-            if (count >= 8 || out.length() >= 380) break;
+            if (count >= 10 || out.length() >= 480) break;
         }
         String res = out.toString().trim();
-        if (res.length() > 400) {
-            res = res.substring(0, 397) + "…";
+        if (res.length() > 500) {
+            res = res.substring(0, 497) + "…";
         }
         return res;
     }

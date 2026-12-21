@@ -2,7 +2,6 @@ package io.github.qimaoww.onepps;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
@@ -1386,39 +1385,28 @@ public class ChargeHistoryActivity extends Activity
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    private int dialogTheme() {
-        return pal.dark
-                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
-                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
-    }
-
     private void showArchiveLimitDialog() {
         final int current = store.getMaxArchives();
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(dp(20), dp(14), dp(20), dp(4));
-
-        TextView info = new TextView(this);
-        info.setText("本地保留上限（1–200 次），超出后自动淘汰最早记录。");
-        info.setTextColor(pal.muted);
-        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        wrap.addView(info);
 
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_NUMBER);
         input.setText(String.valueOf(current));
         input.setSelection(input.getText().length());
         input.setTextColor(pal.ink);
+        input.setHintTextColor(pal.muted);
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        input.setPadding(dp(12), dp(10), dp(12), dp(10));
-        input.setBackground(roundedBox(pal.inset, 10));
+        input.setTypeface(Typeface.DEFAULT_BOLD);
+        input.setFontFeatureSettings("tnum");
+        input.setPadding(dp(14), dp(11), dp(14), dp(11));
+        input.setBackground(roundedBox(pal.inset, 12));
 
         LinearLayout presets = new LinearLayout(this);
         presets.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        prLp.topMargin = dp(12);
-        prLp.bottomMargin = dp(12);
+        prLp.bottomMargin = dp(10);
         int[] vals = {10, 20, 30, 50, 100};
         final TextView[] chips = new TextView[vals.length];
         for (int i = 0; i < vals.length; i++) {
@@ -1427,20 +1415,21 @@ public class ChargeHistoryActivity extends Activity
             c.setText(String.valueOf(val));
             c.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             c.setTypeface(Typeface.DEFAULT_BOLD);
+            c.setFontFeatureSettings("tnum");
             c.setGravity(Gravity.CENTER);
             boolean sel = (val == current);
             c.setTextColor(sel ? Color.WHITE : pal.accent);
-            c.setBackground(roundedBox(sel ? pal.blue : pal.tint, 9));
+            c.setBackground(roundedBox(sel ? pal.blue : pal.tint, 10));
             c.setOnClickListener(v -> {
                 input.setText(String.valueOf(val));
                 input.setSelection(input.getText().length());
                 for (int j = 0; j < chips.length; j++) {
                     boolean active = (vals[j] == val);
                     chips[j].setTextColor(active ? Color.WHITE : pal.accent);
-                    chips[j].setBackground(roundedBox(active ? pal.blue : pal.tint, 9));
+                    chips[j].setBackground(roundedBox(active ? pal.blue : pal.tint, 10));
                 }
             });
-            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
             if (i > 0) cLp.leftMargin = dp(6);
             presets.addView(c, cLp);
             chips[i] = c;
@@ -1449,11 +1438,12 @@ public class ChargeHistoryActivity extends Activity
         wrap.addView(input, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("存档上限设置")
-                .setView(wrap)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存", (d, w) -> {
+        OnePpsDialog.of(this, pal)
+                .title("存档上限设置")
+                .subtitle("本地保留上限（1–200 次），超出后自动淘汰最早记录")
+                .customView(wrap)
+                .negative("取消", null)
+                .positive("保存", () -> {
                     int parsed = parseIntOr(input.getText().toString().trim(), current);
                     int clamped = Math.max(ChargeArchiveStore.MIN_MAX_ARCHIVES,
                             Math.min(ChargeArchiveStore.MAX_MAX_ARCHIVES, parsed));
@@ -1464,11 +1454,12 @@ public class ChargeHistoryActivity extends Activity
     }
 
     private void confirmClearAllArchives() {
-        new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("清空历史存档")
-                .setMessage("确认删除全部 " + store.getArchives().size() + " 条充放电存档？")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("清空", (d, w) -> {
+        OnePpsDialog.of(this, pal)
+                .badge("不可撤销", OnePpsDialog.TONE_DANGER)
+                .title("清空历史存档")
+                .message("确认删除全部 " + store.getArchives().size() + " 条充放电存档？")
+                .negative("取消", null)
+                .positive("确认清空", OnePpsDialog.TONE_DANGER, () -> {
                     selectedArchiveId = SEL_LIVE_AUTO;
                     store.clearAllArchives();
                     showToast("已清空");
