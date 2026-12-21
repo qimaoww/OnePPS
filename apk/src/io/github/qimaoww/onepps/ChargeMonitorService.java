@@ -342,7 +342,7 @@ public class ChargeMonitorService extends Service {
                                     double battV, double c1, double c2,
                                     double usbV, double usbP,
                                     double tempC, int soc, String proto, String profile) {
-        String protoDisplay = (proto != null && !proto.isEmpty() && !"未连接".equals(proto)) ? proto : "";
+        String protoDisplay = shortenProto(proto);
         StringBuilder titleSb = new StringBuilder();
         if (charging) {
             titleSb.append(protoDisplay.isEmpty() ? "充电" : protoDisplay);
@@ -395,7 +395,7 @@ public class ChargeMonitorService extends Service {
 
         StringBuilder line2 = new StringBuilder();
         if (charging) {
-            line2.append("协议 ").append(protoDisplay.isEmpty() ? "标准充电" : protoDisplay);
+            line2.append("协议 ").append(protoDisplay.isEmpty() ? "标准" : protoDisplay);
             if (!Double.isNaN(usbV) && usbV > 3.5) {
                 line2.append(" · USB ").append(String.format(Locale.US, "%.2fV", usbV));
                 if (!Double.isNaN(usbP) && usbP > 0.1) {
@@ -445,6 +445,10 @@ public class ChargeMonitorService extends Service {
         if ("PPS 快充".equals(proto)) return "PPS";
         if ("PD 快充".equals(proto)) return "PD";
         if ("UFCS 快充".equals(proto)) return "UFCS";
+        if ("QC 快充".equals(proto)) return "QC";
+        if ("DCP 充电".equals(proto)) return "DCP";
+        if ("USB 充电".equals(proto)) return "USB";
+        if ("标准充电".equals(proto)) return "标准";
         return proto;
     }
 
