@@ -1390,17 +1390,31 @@ public class ChargeHistoryActivity extends Activity
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
 
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setPadding(dp(14), dp(2), dp(14), dp(2));
+        inputRow.setBackground(roundedBox(pal.inset, 12));
+
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_NUMBER);
         input.setText(String.valueOf(current));
         input.setSelection(input.getText().length());
         input.setTextColor(pal.ink);
         input.setHintTextColor(pal.muted);
-        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         input.setTypeface(Typeface.DEFAULT_BOLD);
         input.setFontFeatureSettings("tnum");
-        input.setPadding(dp(14), dp(11), dp(14), dp(11));
-        input.setBackground(roundedBox(pal.inset, 12));
+        input.setBackground(null);
+        input.setPadding(0, dp(10), dp(8), dp(10));
+        inputRow.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView unit = new TextView(this);
+        unit.setText("次");
+        unit.setTextColor(pal.muted);
+        unit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        unit.setTypeface(Typeface.DEFAULT_BOLD);
+        inputRow.addView(unit);
 
         LinearLayout presets = new LinearLayout(this);
         presets.setOrientation(LinearLayout.HORIZONTAL);
@@ -1435,12 +1449,13 @@ public class ChargeHistoryActivity extends Activity
             chips[i] = c;
         }
         wrap.addView(presets, prLp);
-        wrap.addView(input, new LinearLayout.LayoutParams(
+        wrap.addView(inputRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         OnePpsDialog.of(this, pal)
+                .badge("充放电存档", OnePpsDialog.TONE_ACCENT)
                 .title("存档上限设置")
-                .subtitle("本地保留上限（1–200 次），超出后自动淘汰最早记录")
+                .subtitle("本地保留 1–200 次，超出后自动淘汰最早记录")
                 .customView(wrap)
                 .negative("取消", null)
                 .positive("保存", () -> {
@@ -1457,7 +1472,8 @@ public class ChargeHistoryActivity extends Activity
         OnePpsDialog.of(this, pal)
                 .badge("不可撤销", OnePpsDialog.TONE_DANGER)
                 .title("清空历史存档")
-                .message("确认删除全部 " + store.getArchives().size() + " 条充放电存档？")
+                .subtitle("共 " + store.getArchives().size() + " 条历史充放电记录")
+                .bullet("仅清空已归档历史记录，不影响正在记录的当前充放电周期", OnePpsDialog.TONE_AMBER)
                 .negative("取消", null)
                 .positive("确认清空", OnePpsDialog.TONE_DANGER, () -> {
                     selectedArchiveId = SEL_LIVE_AUTO;

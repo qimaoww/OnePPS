@@ -6,7 +6,11 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -17,14 +21,43 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Signature OnePPS rounded card dialog matching ThemePalette across light & dark modes.
- * Zero stock Android AlertDialog chrome, zero nested card clutter, calibrated for 360dp+ screens.
+ * Supports structured sections, tagged rows, dot checklists, monospace code blocks, and custom views.
  */
 public final class OnePpsDialog {
     public static final int TONE_DEFAULT = 0;
     public static final int TONE_ACCENT = 1;
     public static final int TONE_DANGER = 2;
+    public static final int TONE_AMBER = 3;
+    public static final int TONE_GREEN = 4;
+
+    private static final class Block {
+        static final int KIND_PARAGRAPH = 0;
+        static final int KIND_SECTION = 1;
+        static final int KIND_TAG_ROW = 2;
+        static final int KIND_BULLET = 3;
+        static final int KIND_DIVIDER = 4;
+        static final int KIND_CODE = 5;
+        static final int KIND_VIEW = 6;
+
+        final int kind;
+        final String primary;
+        final String secondary;
+        final int tone;
+        final View view;
+
+        Block(int kind, String primary, String secondary, int tone, View view) {
+            this.kind = kind;
+            this.primary = primary;
+            this.secondary = secondary;
+            this.tone = tone;
+            this.view = view;
+        }
+    }
 
     private final Activity act;
     private final ThemePalette pal;
@@ -32,9 +65,7 @@ public final class OnePpsDialog {
     private int badgeTone = TONE_ACCENT;
     private String title;
     private String subtitle;
-    private String message;
-    private String codeBlock;
-    private View customView;
+    private final List<Block> blocks = new ArrayList<>();
     private String positiveText;
     private int positiveTone = TONE_ACCENT;
     private Runnable positiveAction;
@@ -70,17 +101,47 @@ public final class OnePpsDialog {
     }
 
     public OnePpsDialog message(String m) {
-        this.message = m;
+        if (m != null && !m.isEmpty()) {
+            blocks.add(new Block(Block.KIND_PARAGRAPH, m, null, TONE_DEFAULT, null));
+        }
         return this;
     }
 
-    public OnePpsDialog codeBlock(String c) {
-        this.codeBlock = c;
+    public OnePpsDialog section(String heading) {
+        if (heading != null && !heading.isEmpty()) {
+            blocks.add(new Block(Block.KIND_SECTION, heading, null, TONE_ACCENT, null));
+        }
+        return this;
+    }
+
+    public OnePpsDialog tagRow(String tag, int tone, String desc) {
+        blocks.add(new Block(Block.KIND_TAG_ROW, tag, desc, tone, null));
+        return this;
+    }
+
+    public OnePpsDialog bullet(String text, int tone) {
+        if (text != null && !text.isEmpty()) {
+            blocks.add(new Block(Block.KIND_BULLET, text, null, tone, null));
+        }
+        return this;
+    }
+
+    public OnePpsDialog divider() {
+        blocks.add(new Block(Block.KIND_DIVIDER, null, null, TONE_DEFAULT, null));
+        return this;
+    }
+
+    public OnePpsDialog codeBlock(String code) {
+        if (code != null && !code.isEmpty()) {
+            blocks.add(new Block(Block.KIND_CODE, code, null, TONE_DEFAULT, null));
+        }
         return this;
     }
 
     public OnePpsDialog customView(View v) {
-        this.customView = v;
+        if (v != null) {
+            blocks.add(new Block(Block.KIND_VIEW, null, null, TONE_DEFAULT, v));
+        }
         return this;
     }
 
@@ -122,42 +183,21 @@ public final class OnePpsDialog {
 
         LinearLayout card = new LinearLayout(act);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(20), dp(20), dp(20), dp(18));
+        card.setPadding(dp(20), dp(19), dp(20), dp(18));
 
         GradientDrawable cardBg = new GradientDrawable();
         cardBg.setColor(pal.card);
         cardBg.setCornerRadius(dp(24));
         cardBg.setStroke(Math.max(1, dp(1)), pal.dark ? pal.line : Color.parseColor("#140F172A"));
         card.setBackground(cardBg);
-        card.setElevation(dp(14));
+        card.setElevation(dp(16));
 
-        // 1. Optional top pill badge (e.g. "v1.2.0 → v1.2.1" or "高危操作")
+        // 1. Optional top pill badge
         if (badgeText != null && !badgeText.isEmpty()) {
-            TextView pill = new TextView(act);
-            pill.setText(badgeText);
-            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
-            pill.setTypeface(Typeface.DEFAULT_BOLD);
-            pill.setFontFeatureSettings("tnum");
-            pill.setPadding(dp(10), dp(4), dp(10), dp(4));
-            pill.setSingleLine(true);
-            pill.setEllipsize(TextUtils.TruncateAt.END);
-            int bgCol;
-            int fgCol;
-            if (badgeTone == TONE_DANGER) {
-                bgCol = pal.dangerBg;
-                fgCol = pal.danger;
-            } else if (badgeTone == TONE_DEFAULT) {
-                bgCol = pal.inset;
-                fgCol = pal.muted;
-            } else {
-                bgCol = pal.tint;
-                fgCol = pal.accent;
-            }
-            pill.setTextColor(fgCol);
-            pill.setBackground(roundedBox(bgCol, 99));
+            TextView pill = buildPill(badgeText, badgeTone, 11f, 10, 4);
             LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            pLp.bottomMargin = dp(10);
+            pLp.bottomMargin = dp(8);
             card.addView(pill, pLp);
         }
 
@@ -176,7 +216,8 @@ public final class OnePpsDialog {
             TextView tvSub = new TextView(act);
             tvSub.setText(subtitle);
             tvSub.setTextColor(pal.muted);
-            tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+            tvSub.setLineSpacing(dp(2), 1.0f);
             tvSub.setFontFeatureSettings("tnum");
             LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -184,61 +225,149 @@ public final class OnePpsDialog {
             card.addView(tvSub, sLp);
         }
 
-        // 4. Bounded scrollable body for message / code / custom view
-        boolean hasBody = (message != null && !message.isEmpty())
-                || (codeBlock != null && !codeBlock.isEmpty())
-                || customView != null;
-        if (hasBody) {
-            MaxHeightScrollView sv = new MaxHeightScrollView(act, dp(330));
+        // 4. Structured scrollable body
+        if (!blocks.isEmpty()) {
+            View headerDiv = new View(act);
+            headerDiv.setBackgroundColor(pal.line);
+            LinearLayout.LayoutParams hdLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+            hdLp.topMargin = dp(13);
+            hdLp.bottomMargin = dp(12);
+            card.addView(headerDiv, hdLp);
+
+            MaxHeightScrollView sv = new MaxHeightScrollView(act, dp(360));
             sv.setVerticalScrollBarEnabled(false);
             sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
 
             LinearLayout body = new LinearLayout(act);
             body.setOrientation(LinearLayout.VERTICAL);
 
-            if (message != null && !message.isEmpty()) {
-                TextView tvMsg = new TextView(act);
-                tvMsg.setText(message);
-                tvMsg.setTextColor(pal.dark ? Color.parseColor("#CBD6EA") : Color.parseColor("#47546B"));
-                tvMsg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-                tvMsg.setLineSpacing(dp(4), 1.0f);
-                body.addView(tvMsg);
-            }
+            int bodyTextCol = pal.dark ? Color.parseColor("#CFD9EB") : Color.parseColor("#3B475C");
+            for (int i = 0; i < blocks.size(); i++) {
+                Block b = blocks.get(i);
+                int prevKind = i > 0 ? blocks.get(i - 1).kind : -1;
 
-            if (codeBlock != null && !codeBlock.isEmpty()) {
-                TextView tvCode = new TextView(act);
-                tvCode.setText(codeBlock);
-                tvCode.setTextColor(pal.ink);
-                tvCode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-                tvCode.setTypeface(Typeface.MONOSPACE);
-                tvCode.setLineSpacing(dp(3), 1.0f);
-                tvCode.setTextIsSelectable(true);
-                tvCode.setPadding(dp(12), dp(10), dp(12), dp(10));
-                tvCode.setBackground(roundedBox(pal.inset, 12));
-                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                if (message != null && !message.isEmpty()) cLp.topMargin = dp(12);
-                body.addView(tvCode, cLp);
-            }
+                if (b.kind == Block.KIND_DIVIDER) {
+                    View div = new View(act);
+                    div.setBackgroundColor(pal.line);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+                    lp.topMargin = dp(11);
+                    lp.bottomMargin = dp(11);
+                    body.addView(div, lp);
+                } else if (b.kind == Block.KIND_SECTION) {
+                    TextView sec = new TextView(act);
+                    sec.setText(b.primary);
+                    sec.setTextColor(pal.ink);
+                    sec.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    sec.setTypeface(Typeface.DEFAULT_BOLD);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0 && prevKind != Block.KIND_DIVIDER) lp.topMargin = dp(10);
+                    lp.bottomMargin = dp(6);
+                    body.addView(sec, lp);
+                } else if (b.kind == Block.KIND_PARAGRAPH) {
+                    TextView tv = new TextView(act);
+                    tv.setText(formatBulletLead(b.primary));
+                    tv.setTextColor(bodyTextCol);
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.2f);
+                    tv.setLineSpacing(dp(4), 1.0f);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0 && prevKind != Block.KIND_DIVIDER && prevKind != Block.KIND_SECTION) {
+                        lp.topMargin = dp(8);
+                    }
+                    body.addView(tv, lp);
+                } else if (b.kind == Block.KIND_TAG_ROW) {
+                    LinearLayout row = new LinearLayout(act);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.TOP);
 
-            if (customView != null) {
-                LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                if ((message != null && !message.isEmpty()) || (codeBlock != null && !codeBlock.isEmpty())) {
-                    vLp.topMargin = dp(12);
+                    TextView tag = buildPill(b.primary, b.tone, 11f, 8, 3);
+                    tag.setMinWidth(dp(68));
+                    tag.setGravity(Gravity.CENTER);
+                    LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    tLp.topMargin = dp(1);
+                    tLp.rightMargin = dp(10);
+                    row.addView(tag, tLp);
+
+                    TextView desc = new TextView(act);
+                    desc.setText(b.secondary != null ? b.secondary : "");
+                    desc.setTextColor(bodyTextCol);
+                    desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.6f);
+                    desc.setLineSpacing(dp(3), 1.0f);
+                    desc.setFontFeatureSettings("tnum");
+                    row.addView(desc, new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0 && prevKind != Block.KIND_DIVIDER && prevKind != Block.KIND_SECTION) {
+                        rLp.topMargin = dp(8);
+                    }
+                    body.addView(row, rLp);
+                } else if (b.kind == Block.KIND_BULLET) {
+                    LinearLayout row = new LinearLayout(act);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.TOP);
+
+                    View dot = new View(act);
+                    GradientDrawable dBg = new GradientDrawable();
+                    dBg.setShape(GradientDrawable.OVAL);
+                    dBg.setColor(toneDotColor(b.tone));
+                    dot.setBackground(dBg);
+                    LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+                    dLp.topMargin = dp(6.5f);
+                    dLp.rightMargin = dp(9);
+                    row.addView(dot, dLp);
+
+                    TextView tv = new TextView(act);
+                    tv.setText(formatBulletLead(b.primary));
+                    tv.setTextColor(bodyTextCol);
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.6f);
+                    tv.setLineSpacing(dp(3), 1.0f);
+                    tv.setFontFeatureSettings("tnum");
+                    row.addView(tv, new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0 && prevKind != Block.KIND_DIVIDER && prevKind != Block.KIND_SECTION) {
+                        rLp.topMargin = dp(6);
+                    }
+                    body.addView(row, rLp);
+                } else if (b.kind == Block.KIND_CODE) {
+                    TextView tvCode = new TextView(act);
+                    tvCode.setText(b.primary);
+                    tvCode.setTextColor(pal.ink);
+                    tvCode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                    tvCode.setTypeface(Typeface.MONOSPACE);
+                    tvCode.setLineSpacing(dp(3), 1.0f);
+                    tvCode.setTextIsSelectable(true);
+                    tvCode.setPadding(dp(12), dp(10), dp(12), dp(10));
+                    tvCode.setBackground(roundedBox(pal.inset, 12));
+                    LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0 && prevKind != Block.KIND_DIVIDER) cLp.topMargin = dp(10);
+                    body.addView(tvCode, cLp);
+                } else if (b.kind == Block.KIND_VIEW && b.view != null) {
+                    LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0 && prevKind != Block.KIND_DIVIDER && prevKind != Block.KIND_SECTION) {
+                        vLp.topMargin = dp(10);
+                    }
+                    body.addView(b.view, vLp);
                 }
-                body.addView(customView, vLp);
             }
 
             sv.addView(body, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            svLp.topMargin = dp(12);
-            card.addView(sv, svLp);
+            card.addView(sv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
-        // 5. Primary & Secondary pill buttons (equal width on 2-button layout, full width on 1-button)
+        // 5. Primary & Secondary pill buttons
         boolean hasNeg = negativeText != null && !negativeText.isEmpty();
         boolean hasPos = positiveText != null && !positiveText.isEmpty();
         if (hasNeg || hasPos) {
@@ -247,7 +376,7 @@ public final class OnePpsDialog {
             btnRow.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            brLp.topMargin = dp(18);
+            brLp.topMargin = dp(16);
 
             if (hasNeg) {
                 TextView btnNeg = buildActionBtn(negativeText, pal.inset, pal.ink);
@@ -255,7 +384,7 @@ public final class OnePpsDialog {
                     dialog.dismiss();
                     if (negativeAction != null) negativeAction.run();
                 });
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(43), 1f);
                 if (hasPos) lp.rightMargin = dp(10);
                 btnRow.addView(btnNeg, lp);
             }
@@ -272,17 +401,17 @@ public final class OnePpsDialog {
                     dialog.dismiss();
                     if (positiveAction != null) positiveAction.run();
                 });
-                btnRow.addView(btnPos, new LinearLayout.LayoutParams(0, dp(42), 1f));
+                btnRow.addView(btnPos, new LinearLayout.LayoutParams(0, dp(43), 1f));
             }
             card.addView(btnRow, brLp);
         }
 
-        // 6. Optional tertiary subtle link (e.g. "忽略此版本")
+        // 6. Optional tertiary subtle link
         if (tertiaryText != null && !tertiaryText.isEmpty()) {
             TextView tvTer = new TextView(act);
             tvTer.setText(tertiaryText);
             tvTer.setTextColor(pal.muted);
-            tvTer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tvTer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
             tvTer.setTypeface(Typeface.DEFAULT_BOLD);
             tvTer.setGravity(Gravity.CENTER);
             tvTer.setPadding(dp(12), dp(8), dp(12), dp(2));
@@ -292,7 +421,7 @@ public final class OnePpsDialog {
             });
             LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tLp.topMargin = dp(6);
+            tLp.topMargin = dp(4);
             card.addView(tvTer, tLp);
         }
 
@@ -301,17 +430,69 @@ public final class OnePpsDialog {
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             int screenW = act.getResources().getDisplayMetrics().widthPixels;
-            int targetW = Math.min(screenW - dp(36), dp(380));
+            int targetW = Math.min(screenW - dp(32), dp(372));
             WindowManager.LayoutParams lp = w.getAttributes();
             lp.width = targetW;
             lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
             lp.gravity = Gravity.CENTER;
-            lp.dimAmount = pal.dark ? 0.64f : 0.46f;
+            lp.dimAmount = pal.dark ? 0.64f : 0.44f;
             w.setAttributes(lp);
             w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         }
         dialog.show();
         return dialog;
+    }
+
+    private CharSequence formatBulletLead(String text) {
+        if (text == null) return "";
+        int colon = text.indexOf('：');
+        if (colon > 0 && colon <= 18 && colon < text.length() - 1) {
+            SpannableString ss = new SpannableString(text);
+            ss.setSpan(new StyleSpan(Typeface.BOLD), 0, colon + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new ForegroundColorSpan(pal.ink), 0, colon + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            return ss;
+        }
+        return text;
+    }
+
+    private TextView buildPill(String text, int tone, float sp, int padH, int padV) {
+        TextView pill = new TextView(act);
+        pill.setText(text);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        pill.setTypeface(Typeface.DEFAULT_BOLD);
+        pill.setFontFeatureSettings("tnum");
+        pill.setPadding(dp(padH), dp(padV), dp(padH), dp(padV));
+        pill.setSingleLine(true);
+        pill.setEllipsize(TextUtils.TruncateAt.END);
+        int bgCol;
+        int fgCol;
+        if (tone == TONE_DANGER) {
+            bgCol = pal.turboBg;
+            fgCol = pal.turboInk;
+        } else if (tone == TONE_AMBER) {
+            bgCol = pal.boostBg;
+            fgCol = pal.boostInk;
+        } else if (tone == TONE_GREEN) {
+            bgCol = pal.dark ? Color.parseColor("#1A352A") : Color.parseColor("#E6F7F0");
+            fgCol = pal.green;
+        } else if (tone == TONE_DEFAULT) {
+            bgCol = pal.inset;
+            fgCol = pal.muted;
+        } else {
+            bgCol = pal.tint;
+            fgCol = pal.accent;
+        }
+        pill.setTextColor(fgCol);
+        pill.setBackground(roundedBox(bgCol, 8));
+        return pill;
+    }
+
+    private int toneDotColor(int tone) {
+        if (tone == TONE_DANGER) return pal.turboAccent;
+        if (tone == TONE_AMBER) return pal.boostSwitch;
+        if (tone == TONE_GREEN) return pal.green;
+        if (tone == TONE_DEFAULT) return pal.muted;
+        return pal.blue;
     }
 
     private TextView buildActionBtn(String label, int bgColor, int textColor) {
@@ -323,7 +504,7 @@ public final class OnePpsDialog {
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
         btn.setEllipsize(TextUtils.TruncateAt.END);
-        btn.setBackground(roundedBox(bgColor, 13));
+        btn.setBackground(roundedBox(bgColor, 14));
         return btn;
     }
 

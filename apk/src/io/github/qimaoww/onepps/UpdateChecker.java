@@ -166,8 +166,7 @@ public final class UpdateChecker {
     public static String cleanNotes(String raw) {
         if (raw == null) return "";
         String[] lines = raw.replace("\r\n", "\n").replace('\r', '\n').split("\n");
-        StringBuilder out = new StringBuilder();
-        int count = 0;
+        List<String> cleaned = new ArrayList<>();
         for (String line : lines) {
             String t = line.trim();
             if (t.isEmpty()) continue;
@@ -175,22 +174,35 @@ public final class UpdateChecker {
             while (t.startsWith("#")) t = t.substring(1).trim();
             t = t.replace("**", "").replace("`", "");
             if (t.isEmpty()) continue;
-            // Skip redundant top title ("OnePPS v1.2.1") and signature/checksum footer
             if (isHeading && t.toLowerCase(Locale.US).startsWith("onepps v")) continue;
             if (isHeading && (t.contains("签名") || t.contains("校验") || t.toLowerCase(Locale.US).contains("sha-256"))) break;
             if (t.startsWith("- ") || t.startsWith("* ")) {
-                t = "• " + t.substring(2).trim();
+                String body = t.substring(2).trim();
+                // Merge dangling "小标题：" parent bullet with its immediate child bullet
+                if (!cleaned.isEmpty()) {
+                    String prev = cleaned.get(cleaned.size() - 1);
+                    if (prev.startsWith("• ") && (prev.endsWith("：") || prev.endsWith(":"))) {
+                        cleaned.set(cleaned.size() - 1, prev + body);
+                        continue;
+                    }
+                }
+                cleaned.add("• " + body);
             } else if (isHeading) {
-                t = "【" + t + "】";
+                cleaned.add("【" + t + "】");
+            } else {
+                cleaned.add(t);
             }
+            if (cleaned.size() >= 10) break;
+        }
+        StringBuilder out = new StringBuilder();
+        for (String item : cleaned) {
             if (out.length() > 0) out.append('\n');
-            out.append(t);
-            count++;
-            if (count >= 10 || out.length() >= 480) break;
+            out.append(item);
+            if (out.length() >= 520) break;
         }
         String res = out.toString().trim();
-        if (res.length() > 500) {
-            res = res.substring(0, 497) + "…";
+        if (res.length() > 540) {
+            res = res.substring(0, 537) + "…";
         }
         return res;
     }

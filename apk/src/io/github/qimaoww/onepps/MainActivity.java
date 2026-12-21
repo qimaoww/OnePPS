@@ -532,55 +532,64 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         return btn;
     }
 
-    private void showHelpDialog(String title, String message) {
-        OnePpsDialog.of(this, pal)
-                .title(title)
-                .message(message)
-                .positive("知道了", null)
-                .show();
-    }
-
     private void showPpsHelp() {
         if ("slider".equals(currentPowerMode)) {
-            showHelpDialog("动态模式",
-                    "动态模式在内存中动态调节 PPS 功率上限（18–55W），不写任何分区，重启即还原原厂状态。\n\n"
-                    + "「充电加速」开启 COOL_DOWN = 0 与亮屏不降流，完整保留原厂电压上限与高温保护。\n\n"
-                    + "开启「开机自动应用」自带开机熔断保护：若上次加载异常未完成，下次开机自动熔断跳过。");
-        } else if (currentCapDtbo) {
-            showHelpDialog("PPS 模式说明",
-                    "【动态模式（推荐）】\n"
-                    + "在内存中启用 PPS，不刷任何分区，支持 原厂 / 33W / 55W 免重启热切（需拔线空闲切换）与三档充电加速：\n"
-                    + "• 关闭：原厂第三方曲线（4.46V）与原厂温控；\n"
-                    + "• 均衡加速：亮屏不降流 + 12 阶冰川曲线（4.565V），保留 FCL 与 41°C 原厂温控；\n"
-                    + "• 极速：拦截 FCL 提前限流，4.570V 满血曲线，保留 4.585V 硬件兜底与高温保护。\n"
-                    + "「开机自动应用」内置开机熔断保护，异常时下次开机自动跳过。\n\n"
-                    + "【DTBO 模式（KSU 模块联动）】\n"
-                    + "支持「全分区」与「补丁模式」，仅写入当前活动槽位并保留 AVB 校验，完成后需重启生效；更换模式前请先恢复原厂。与动态模式互斥，切回动态前请先恢复原厂 DTBO 并重启。");
-        } else {
-            showHelpDialog("动态模式与充电加速",
-                    "动态模式在内存中启用 PPS，不写任何分区，支持 原厂 / 33W / 55W 免重启热切（需拔线空闲切换），重启即还原原厂状态。\n\n"
-                    + "「充电加速」提供三档热切（均保留高温、接口过温、过流与 4.585V 硬件满充兜底）：\n"
-                    + "• 关闭：原厂第三方曲线（4.46V）与原厂温控；\n"
-                    + "• 均衡加速：解除亮屏 COOL_DOWN 与 LED_ON 降流，启用 12 阶冰川平滑曲线（4.565V），保留 FCL 保护与 41°C 原厂温控；\n"
-                    + "• 极速：进一步拦截 FCL 提前限流，采用 4.570V 满血曲线并将 41–43°C 档位调至 4.5A/4A/3A。\n\n"
-                    + "开启「开机自动应用」自带开机熔断保护：若上次加载异常未完成，下次开机自动熔断跳过。");
+            OnePpsDialog.of(this, pal)
+                    .badge("模式说明", OnePpsDialog.TONE_ACCENT)
+                    .title("动态模式")
+                    .subtitle("内存热切不写分区 · 重启自动还原原厂")
+                    .tagRow("功率调节", OnePpsDialog.TONE_ACCENT, "支持 18–55W 连续调节 PPS 功率上限")
+                    .tagRow("充电加速", OnePpsDialog.TONE_AMBER, "COOL_DOWN = 0 且亮屏不降流，保留原厂电压与温控")
+                    .divider()
+                    .bullet("开启「开机自动应用」自带开机熔断保护，加载异常下次自动跳过", OnePpsDialog.TONE_GREEN)
+                    .positive("知道了", null)
+                    .show();
+            return;
         }
+
+        OnePpsDialog dlg = OnePpsDialog.of(this, pal)
+                .badge(currentCapDtbo ? "PPS 模式说明" : "使用说明", OnePpsDialog.TONE_ACCENT)
+                .title(currentCapDtbo ? "动态模式与 DTBO" : "动态模式与充电加速")
+                .subtitle("内存热切不写分区 · 需拔线空闲切换 · 重启还原原厂")
+                .section("充电加速三档")
+                .tagRow("关闭", OnePpsDialog.TONE_DEFAULT, "原厂 4.46V 曲线，保留原厂温控")
+                .tagRow("均衡加速", OnePpsDialog.TONE_AMBER, "亮屏不降流，12 阶冰川曲线 4.565V\n保留 FCL 与 41°C 原厂温控")
+                .tagRow("极速", OnePpsDialog.TONE_DANGER, "拦截 FCL 限流，4.570V 满血曲线\n41–43°C 档位 4.5A / 4A / 3A")
+                .divider()
+                .bullet("全档位保留高温、接口过温、过流与 4.585V 硬件满充兜底", OnePpsDialog.TONE_GREEN)
+                .bullet("「开机自动应用」自带熔断保护，异常时下次开机自动跳过", OnePpsDialog.TONE_ACCENT);
+
+        if (currentCapDtbo) {
+            dlg.divider()
+                    .section("DTBO 模式（KSU 联动）")
+                    .bullet("支持全分区与补丁模式，仅写活动槽位并保留 AVB 校验，重启生效", OnePpsDialog.TONE_ACCENT)
+                    .bullet("与动态模式互斥，更换模式或切回动态前请先恢复原厂 DTBO 并重启", OnePpsDialog.TONE_AMBER);
+        }
+        dlg.positive("知道了", null).show();
     }
 
     private void showUfcsHelp() {
-        showHelpDialog("UFCS 协议",
-                "关闭 UFCS 立即生效，不写分区。关闭后不一定切换到 PPS，充电速度可能降低。\n\n"
-                + "开启「重启后保持关闭」，下次开机自动关闭 UFCS。关掉主开关可恢复系统默认。");
+        OnePpsDialog.of(this, pal)
+                .badge("协议说明", OnePpsDialog.TONE_ACCENT)
+                .title("UFCS 协议控制")
+                .subtitle("实时拦截不写分区 · 随时开关恢复默认")
+                .tagRow("关闭 UFCS", OnePpsDialog.TONE_ACCENT, "立即禁用 UFCS 握手，关闭主开关即可恢复系统默认")
+                .tagRow("重启保持", OnePpsDialog.TONE_DEFAULT, "下次开机自动维持 UFCS 关闭状态")
+                .divider()
+                .bullet("关闭后不保证一定切至 PPS，部分充电器实际功率可能下降", OnePpsDialog.TONE_AMBER)
+                .positive("知道了", null)
+                .show();
     }
 
     private void showRescueDialog() {
         final String cmds = "sh /data/adb/PJX110_PPS_KSU/rescue/restore_stock.sh check last\n"
                 + "sh /data/adb/PJX110_PPS_KSU/rescue/restore_stock.sh restore last";
-        String msg = "若刷写 DTBO 后无法开机，请在 Recovery 挂载 /data 后先检查备份，确认无误再恢复（卸载模块不会撤销已写入的 DTBO）：";
         OnePpsDialog.of(this, pal)
                 .badge("Recovery 救援", OnePpsDialog.TONE_DANGER)
                 .title("启动失败恢复")
-                .message(msg)
+                .subtitle("卸载模块不会撤销已写入的 DTBO 分区")
+                .bullet("在 Recovery 中挂载 /data 后，先运行 check 核验原厂备份", OnePpsDialog.TONE_ACCENT)
+                .bullet("确认备份有效后再执行 restore 恢复原厂 DTBO", OnePpsDialog.TONE_AMBER)
                 .codeBlock(cmds)
                 .negative("复制命令", () -> {
                     ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -1904,10 +1913,26 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         OnePpsDialog dlg = OnePpsDialog.of(this, pal)
                 .badge(info.currentVersion + "  →  " + info.latestTag, OnePpsDialog.TONE_ACCENT)
                 .title("发现新版本")
-                .message(info.notes != null && !info.notes.isEmpty()
-                        ? info.notes
-                        : "已有新版 OnePPS 发布，建议更新以获取最新修复与优化。")
-                .negative("稍后", null)
+                .subtitle("建议更新以获取最新修复与功能优化");
+
+        if (info.notes != null && !info.notes.isEmpty()) {
+            String[] lines = info.notes.split("\n");
+            for (String raw : lines) {
+                String line = raw.trim();
+                if (line.isEmpty()) continue;
+                if (line.startsWith("【") && line.endsWith("】") && line.length() > 2) {
+                    dlg.section(line.substring(1, line.length() - 1));
+                } else if (line.startsWith("• ")) {
+                    dlg.bullet(line.substring(2).trim(), OnePpsDialog.TONE_ACCENT);
+                } else {
+                    dlg.bullet(line, OnePpsDialog.TONE_DEFAULT);
+                }
+            }
+        } else {
+            dlg.bullet("已发布新版本，点击下方前往 GitHub Releases 下载安装包", OnePpsDialog.TONE_ACCENT);
+        }
+
+        dlg.negative("稍后", null)
                 .positive("前往下载", () -> openReleaseUrl(info.htmlUrl));
         if (allowIgnore) {
             dlg.tertiary("忽略此版本启动提醒", () -> {
@@ -2178,7 +2203,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             OnePpsDialog.of(this, pal)
                     .badge("DTBO 管理", OnePpsDialog.TONE_ACCENT)
                     .title("使用内置全分区模式")
-                    .message("校验当前槽的原厂、33W 和 55W 内置镜像。仅记录选择，不写入分区。")
+                    .subtitle("仅记录选择，不写入分区")
+                    .bullet("校验当前槽位的原厂、33W 与 55W 内置镜像", OnePpsDialog.TONE_ACCENT)
+                    .bullet("校验通过后可直接切换写入目标档位", OnePpsDialog.TONE_GREEN)
                     .negative("取消", null)
                     .positive("选择全分区", () -> runDtboAction("dtbo_mode", "select_static", "正在校验内置镜像…", "已切换全分区模式"))
                     .show();
@@ -2186,7 +2213,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             OnePpsDialog.of(this, pal)
                     .badge("DTBO 管理", OnePpsDialog.TONE_ACCENT)
                     .title("切换全分区模式")
-                    .message("重新生成并校验三个完整镜像。仅切换管理模式，不写入分区。")
+                    .subtitle("仅切换管理模式，不写入分区")
+                    .bullet("重新生成并校验原厂、33W 与 55W 三个完整镜像", OnePpsDialog.TONE_ACCENT)
                     .negative("取消", null)
                     .positive("确认切换", () -> runDtboAction("dtbo_mode", "promote", "正在生成并校验全分区镜像…", "已切换全分区模式"))
                     .show();
@@ -2196,12 +2224,15 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private void onDtboPatchClicked() {
         if (busy || dtboBusy || lastDtboState == null) return;
         if (lastDtboState.canEnable) {
-            String msg = (lastDtboState.otaPatch ? "仅为 OTA 换入的新原厂 DTBO 启用补丁。" : "")
-                    + "检测驱动、DTBO 与 AVB，并保存精确原厂备份和救援快照。本操作不写入分区。";
-            OnePpsDialog.of(this, pal)
+            OnePpsDialog dlg = OnePpsDialog.of(this, pal)
                     .badge("DTBO 补丁", OnePpsDialog.TONE_ACCENT)
                     .title("启用补丁模式")
-                    .message(msg)
+                    .subtitle("仅检测并生成备份，不写入分区");
+            if (lastDtboState.otaPatch) {
+                dlg.bullet("仅为 OTA 换入的新原厂 DTBO 启用补丁", OnePpsDialog.TONE_AMBER);
+            }
+            dlg.bullet("检测驱动、DTBO 与 AVB 资源完整性", OnePpsDialog.TONE_ACCENT)
+                    .bullet("自动保存精确原厂备份与 Recovery 救援快照", OnePpsDialog.TONE_GREEN)
                     .negative("取消", null)
                     .positive("检测并启用", () -> runDtboAction("dtbo_mode", "enable", "正在检测补丁并备份原厂 DTBO…", "已启用补丁模式"))
                     .show();
@@ -2209,7 +2240,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             OnePpsDialog.of(this, pal)
                     .badge("DTBO 补丁", OnePpsDialog.TONE_ACCENT)
                     .title("重新检测补丁")
-                    .message("重新检测驱动、DTBO 与 AVB 资源。本操作不写入分区。")
+                    .subtitle("仅重新核验，不写入分区")
+                    .bullet("重新检测驱动、DTBO 与 AVB 资源并刷新状态", OnePpsDialog.TONE_ACCENT)
                     .negative("取消", null)
                     .positive("重新检测", () -> runDtboAction("dtbo_mode", "recheck", "正在重新检测补丁…", "补丁检测完成"))
                     .show();
@@ -2222,17 +2254,17 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         String pLabel = dtboProfileLabel(target);
         String slot = (lastDtbo != null && !isEmpty(lastDtbo.get("slot"))) ? lastDtbo.get("slot") : "当前";
         String modeStr = "patch".equals(lastDtboState.mode) ? "补丁模式" : "全分区模式";
-        String msg = "即将使用「" + modeStr + "」向当前活动槽位 " + slot + " 写入 " + pLabel + " DTBO 分区。\n\n"
-                + "• 仅写入当前活动槽位，保留原始 AVB 校验并回读验证\n"
-                + "• 写入前自动校验并保留原厂救援快照\n"
-                + ("pps55".equals(target) ? "• 55W 需支持 5A PPS 的充电器与线材\n" : "")
-                + "• 完成后需重启生效";
 
-        OnePpsDialog.of(this, pal)
+        OnePpsDialog dlg = OnePpsDialog.of(this, pal)
                 .badge(modeStr + " · 槽位 " + slot, stock ? OnePpsDialog.TONE_ACCENT : OnePpsDialog.TONE_DANGER)
                 .title(stock ? "确认恢复原厂 DTBO" : ("确认写入 " + pLabel + " DTBO"))
-                .message(msg)
-                .negative("取消", null)
+                .subtitle("向活动槽位 " + slot + " 写入后需重启生效")
+                .bullet("仅写入当前活动槽位，保留原始 AVB 校验并回读验证", OnePpsDialog.TONE_ACCENT)
+                .bullet("写入前自动校验并保留原厂救援快照", OnePpsDialog.TONE_GREEN);
+        if ("pps55".equals(target)) {
+            dlg.bullet("55W 需支持 5A PPS 的充电器与线材", OnePpsDialog.TONE_AMBER);
+        }
+        dlg.negative("取消", null)
                 .positive(stock ? "恢复原厂" : "确认写入",
                         stock ? OnePpsDialog.TONE_ACCENT : OnePpsDialog.TONE_DANGER,
                         () -> runDtboFlash(target, slot, pLabel))
@@ -2244,8 +2276,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         OnePpsDialog.of(this, pal)
                 .badge("需要重启生效", OnePpsDialog.TONE_DANGER)
                 .title("立即重启设备")
-                .message("重启后新写入的 DTBO 配置将立即生效，确认现在重启？")
-                .negative("稍后手动重启", null)
+                .subtitle("新写入的 DTBO 配置将在重启后生效")
+                .bullet("重启前请确认已保存其他应用中的未完成内容", OnePpsDialog.TONE_AMBER)
+                .negative("稍后重启", null)
                 .positive("立即重启", OnePpsDialog.TONE_DANGER, () -> {
                     showFloatingToast("warn", "正在重启…");
                     final Context appCtx = getApplicationContext();
