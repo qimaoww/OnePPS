@@ -25,11 +25,11 @@ public final class ChargeArchiveStore {
     private static final String PREF_NAME = "onepps_archive_cfg";
     private static final String KEY_MAX_ARCHIVES = "max_archives";
     private static final int MAX_SESSION_POINTS = 2400;
-    private static final long SESSION_GAP_MS = 15L * 60L * 1000L;
     private static final long COMPLETE_REOPEN_GAP_MS = 2L * 60L * 1000L;
-    private static final int AUTO_ARCHIVE_MIN_CHG_SAMPLES = 3;
+    private static final int AUTO_ARCHIVE_MIN_SAMPLES = 3;
     private static final long AUTO_ARCHIVE_MIN_SPAN_MS = 6_000L;
     private static final int UNPLUG_DEBOUNCE_SAMPLES = 3;
+    private static final int OFFLINE_RECHARGE_JUMP_SOC = 15;
 
     public static final class Sample {
         public final long ts;
@@ -116,7 +116,11 @@ public final class ChargeArchiveStore {
         }
 
         public long effectiveDurationMs() {
-            return activeDurationMs > 0 ? activeDurationMs : Math.max(0L, endTs - startTs);
+            long wall = Math.max(0L, endTs - startTs);
+            if (!chargingSession) {
+                return Math.max(activeDurationMs, wall);
+            }
+            return activeDurationMs > 0 ? activeDurationMs : wall;
         }
 
         JSONObject toJson() throws Exception {
@@ -194,31 +198,47 @@ public final class ChargeArchiveStore {
     }
 
     private final Context appCtx;
+    private int memMaxArchives = DEFAULT_MAX_ARCHIVES;
     private final File dir;
     private final File indexFile;
-    private final File liveFile;
-    private final File liveMetaFile;
-    private final List<Sample> livePoints = new ArrayList<>();
+    private final File liveChargeFile;
+    private final File liveChargeMetaFile;
+    private final File liveDischargeFile;
+    private final File liveDischargeMetaFile;
+    private final File legacyLiveFile;
+    private final File legacyLiveMetaFile;
+
+    private final List<Sample> liveChargePoints = new ArrayList<>();
+    private final List<Sample> liveDischargePoints = new ArrayList<>();
     private final List<SessionMeta> archives = new ArrayList<>();
     private final List<Listener> listeners = new ArrayList<>();
 
-    private String liveProtocol = "";
-    private String liveProfile = "";
-    private int liveChgSamples = 0;
-    private int liveMaxChgSoc = -1;
-    private boolean livePausedUnplugged = false;
-    private int consecutiveDischarging = 0;
+    private String liveChargeProtocol = "";
+    private String liveChargeProfile = "";
+    private int liveChargeMaxSoc = -1;
+    private boolean lastSampleCharging = false;
+    private int unplugDebounceCount = 0;
 
     private ChargeArchiveStore(Context ctx) {
+        this(ctx, new File(ctx.getFilesDir(), "charge_archives"), DEFAULT_MAX_ARCHIVES);
+    }
+
+    // Package-private constructor for isolated unit testing without Android Context
+    ChargeArchiveStore(Context ctx, File storageDir, int initialMaxArchives) {
         this.appCtx = ctx;
-        this.dir = new File(ctx.getFilesDir(), "charge_archives");
+        this.memMaxArchives = Math.max(MIN_MAX_ARCHIVES, Math.min(MAX_MAX_ARCHIVES, initialMaxArchives));
+        this.dir = storageDir;
         if (!dir.exists()) {
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
         }
         this.indexFile = new File(dir, "index.json");
-        this.liveFile = new File(dir, "live_session.tsv");
-        this.liveMetaFile = new File(dir, "live_meta.json");
+        this.liveChargeFile = new File(dir, "live_charge.tsv");
+        this.liveChargeMetaFile = new File(dir, "live_charge_meta.json");
+        this.liveDischargeFile = new File(dir, "live_discharge.tsv");
+        this.liveDischargeMetaFile = new File(dir, "live_discharge_meta.json");
+        this.legacyLiveFile = new File(dir, "live_session.tsv");
+        this.legacyLiveMetaFile = new File(dir, "live_meta.json");
         loadIndex();
         loadLive();
     }
@@ -242,6 +262,7 @@ public final class ChargeArchiveStore {
     }
 
     public int getMaxArchives() {
+        if (appCtx == null) return memMaxArchives;
         SharedPreferences sp = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
         int v = sp.getInt(KEY_MAX_ARCHIVES, DEFAULT_MAX_ARCHIVES);
         return Math.max(MIN_MAX_ARCHIVES, Math.min(MAX_MAX_ARCHIVES, v));
@@ -249,10 +270,13 @@ public final class ChargeArchiveStore {
 
     public synchronized void setMaxArchives(int limit) {
         int clamped = Math.max(MIN_MAX_ARCHIVES, Math.min(MAX_MAX_ARCHIVES, limit));
-        appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putInt(KEY_MAX_ARCHIVES, clamped)
-                .apply();
+        memMaxArchives = clamped;
+        if (appCtx != null) {
+            appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_MAX_ARCHIVES, clamped)
+                    .apply();
+        }
         pruneArchivesLocked(clamped);
         saveIndexLocked();
         notifyListeners();
@@ -272,106 +296,205 @@ public final class ChargeArchiveStore {
         Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, charging, usbPower, cellV);
         boolean changed = false;
         synchronized (this) {
-            Sample last = livePoints.isEmpty() ? null : livePoints.get(livePoints.size() - 1);
-
             if (charging) {
-                consecutiveDischarging = 0;
-                // If an earlier cycle ALREADY reached 90%+ and then had a break (>2m), archive it & start a fresh cycle!
-                if (liveChgSamples > 0 && liveMaxChgSoc >= CYCLE_COMPLETE_SOC
-                        && last != null && (ts - last.ts > COMPLETE_REOPEN_GAP_MS || ts < last.ts)) {
-                    autoArchiveLiveIfQualifiedLocked();
-                    resetLiveLocked();
-                    last = null;
-                }
-                // Transition from pure pre-charge discharge preview to a fresh 0-100 charging cycle
-                if (liveChgSamples == 0 && !livePoints.isEmpty()) {
-                    resetLiveLocked();
-                    last = null;
-                }
-                livePausedUnplugged = false;
-                if (soc >= 0 && soc > liveMaxChgSoc) {
-                    liveMaxChgSoc = soc;
-                }
-                if (protocol != null && !protocol.isEmpty() && !"未连接".equals(protocol)) {
-                    liveProtocol = protocol;
-                }
-                if (profile != null && !profile.isEmpty()) {
-                    liveProfile = profile;
-                }
-                if (last != null && ts - last.ts < 800L && ts >= last.ts) {
-                    livePoints.set(livePoints.size() - 1, next);
-                } else {
-                    livePoints.add(next);
-                    liveChgSamples++;
-                    if (livePoints.size() > MAX_SESSION_POINTS) {
-                        compressOldestHalfLocked();
+                lastSampleCharging = true;
+                unplugDebounceCount = 0;
+
+                Sample lastChg = liveChargePoints.isEmpty() ? null : liveChargePoints.get(liveChargePoints.size() - 1);
+                // If an earlier charging cycle ALREADY reached 90%+ and then had a break (>2m), archive it & start a fresh cycle!
+                if (lastChg != null && liveChargeMaxSoc >= CYCLE_COMPLETE_SOC
+                        && (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS || ts < lastChg.ts)) {
+                    long completedEndTs = lastChg.ts;
+                    autoArchiveLiveChargeIfQualifiedLocked();
+                    resetLiveChargeLocked();
+                    lastChg = null;
+                    // Also finalize any discharge cycle that preceded that completed 90%+ charge
+                    if (!liveDischargePoints.isEmpty()) {
+                        Sample lastDis = liveDischargePoints.get(liveDischargePoints.size() - 1);
+                        if (lastDis.ts <= completedEndTs + 5_000L) {
+                            autoArchiveLiveDischargeIfQualifiedLocked();
+                            resetLiveDischargeLocked();
+                            saveLiveDischargeLocked();
+                        }
                     }
                 }
-                saveLiveLocked();
+
+                if (soc >= 0 && soc > liveChargeMaxSoc) {
+                    liveChargeMaxSoc = soc;
+                }
+                if (protocol != null && !protocol.isEmpty() && !"未连接".equals(protocol)) {
+                    liveChargeProtocol = protocol;
+                }
+                if (profile != null && !profile.isEmpty()) {
+                    liveChargeProfile = profile;
+                }
+                if (lastChg != null && ts >= lastChg.ts && ts - lastChg.ts < 800L) {
+                    liveChargePoints.set(liveChargePoints.size() - 1, next);
+                } else {
+                    liveChargePoints.add(next);
+                    if (liveChargePoints.size() > MAX_SESSION_POINTS) {
+                        compressOldestHalfLocked(liveChargePoints);
+                    }
+                }
+                saveLiveChargeLocked();
                 changed = true;
             } else {
                 // Discharging / unplugged
-                if (liveChgSamples > 0) {
-                    consecutiveDischarging++;
-                    boolean longBreak = last != null && (ts - last.ts > COMPLETE_REOPEN_GAP_MS || ts < last.ts);
-                    if (liveMaxChgSoc >= CYCLE_COMPLETE_SOC) {
-                        // 0-100 cycle reached 90%+! Once unplug is confirmed, archive & start a brand-new cycle
-                        if (consecutiveDischarging >= UNPLUG_DEBOUNCE_SAMPLES || longBreak) {
-                            autoArchiveLiveIfQualifiedLocked();
-                            resetLiveLocked();
-                            livePoints.add(next);
-                            saveLiveLocked();
-                            changed = true;
-                        }
-                    } else {
-                        // Below 90%: DO NOT archive and DO NOT reset! Pause charging cycle until plugged back in
-                        if (!livePausedUnplugged) {
-                            livePausedUnplugged = true;
-                            saveLiveLocked();
-                            changed = true;
-                        }
+                lastSampleCharging = false;
+
+                // 1) If active charging cycle reached 90%+, confirm unplug then archive BOTH charge & previous discharge cycles!
+                if (!liveChargePoints.isEmpty() && liveChargeMaxSoc >= CYCLE_COMPLETE_SOC) {
+                    unplugDebounceCount++;
+                    Sample lastChg = liveChargePoints.get(liveChargePoints.size() - 1);
+                    boolean longBreak = (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS || ts < lastChg.ts);
+                    if (unplugDebounceCount < UNPLUG_DEBOUNCE_SAMPLES && !longBreak) {
+                        // Wait for debounce confirmation before finalizing a 90%+ cycle
+                        return;
+                    }
+                    autoArchiveLiveChargeIfQualifiedLocked();
+                    resetLiveChargeLocked();
+                    saveLiveChargeLocked();
+                    unplugDebounceCount = 0;
+
+                    // Completed a 90%+ charge -> finalize previous discharge cycle and start a fresh 100->0% discharge cycle!
+                    if (!liveDischargePoints.isEmpty()) {
+                        autoArchiveLiveDischargeIfQualifiedLocked();
+                        resetLiveDischargeLocked();
                     }
                 } else {
-                    // Pure discharging preview before any charging cycle starts
-                    if (last != null && (ts - last.ts > SESSION_GAP_MS || ts < last.ts)) {
-                        resetLiveLocked();
-                        last = null;
-                    }
-                    if (last != null && ts - last.ts < 800L && ts >= last.ts) {
-                        livePoints.set(livePoints.size() - 1, next);
-                    } else {
-                        livePoints.add(next);
-                        if (livePoints.size() > MAX_SESSION_POINTS) {
-                            compressOldestHalfLocked();
+                    unplugDebounceCount = 0;
+                }
+
+                // 2) Offline 90%+ recharge detection: if App was killed while phone charged to 90%+,
+                //    detect the SoC jump to >= 90% and roll over to a new discharge (and charge) cycle!
+                if (!liveDischargePoints.isEmpty() && soc >= CYCLE_COMPLETE_SOC) {
+                    int lastDisSoc = findLastValidSoc(liveDischargePoints);
+                    if (lastDisSoc >= 0 && soc >= lastDisSoc + OFFLINE_RECHARGE_JUMP_SOC) {
+                        autoArchiveLiveDischargeIfQualifiedLocked();
+                        resetLiveDischargeLocked();
+                        if (!liveChargePoints.isEmpty()) {
+                            Sample lastChg = liveChargePoints.get(liveChargePoints.size() - 1);
+                            if (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS) {
+                                // Phone completed a 90%+ charge offline; roll over stale pre-90% charge record
+                                if (liveChargePoints.size() >= AUTO_ARCHIVE_MIN_SAMPLES) {
+                                    SessionMeta staleMeta = buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
+                                    if (staleMeta.effectiveDurationMs() >= AUTO_ARCHIVE_MIN_SPAN_MS || liveChargePoints.size() >= 5) {
+                                        writeArchiveLocked(staleMeta, new ArrayList<>(liveChargePoints));
+                                    }
+                                }
+                                resetLiveChargeLocked();
+                                saveLiveChargeLocked();
+                            }
                         }
                     }
-                    saveLiveLocked();
-                    changed = true;
                 }
+
+                // 3) Append to continuous 100-0% discharge cycle (NEVER wiped by 15-min idle gap or <90% top-up!)
+                Sample lastDis = liveDischargePoints.isEmpty() ? null : liveDischargePoints.get(liveDischargePoints.size() - 1);
+                if (lastDis != null && ts >= lastDis.ts && ts - lastDis.ts < 800L) {
+                    liveDischargePoints.set(liveDischargePoints.size() - 1, next);
+                } else {
+                    liveDischargePoints.add(next);
+                    if (liveDischargePoints.size() > MAX_SESSION_POINTS) {
+                        compressOldestHalfLocked(liveDischargePoints);
+                    }
+                }
+                saveLiveDischargeLocked();
+                changed = true;
             }
         }
         if (changed) notifyListeners();
     }
 
+    public synchronized boolean isLastSampleCharging() {
+        if (!liveChargePoints.isEmpty() && liveDischargePoints.isEmpty()) return true;
+        if (liveChargePoints.isEmpty() && !liveDischargePoints.isEmpty()) return false;
+        return lastSampleCharging;
+    }
+
+    public synchronized boolean isChargeCyclePaused() {
+        return !liveChargePoints.isEmpty() && !lastSampleCharging;
+    }
+
+    public synchronized boolean isDischargeCyclePaused() {
+        return !liveDischargePoints.isEmpty() && lastSampleCharging;
+    }
+
+    // Legacy compatibility alias
     public synchronized boolean isCyclePaused() {
-        return liveChgSamples > 0 && livePausedUnplugged;
+        return isChargeCyclePaused();
+    }
+
+    public synchronized int getLiveChargeMaxSoc() {
+        return liveChargeMaxSoc;
     }
 
     public synchronized int getLiveMaxChgSoc() {
-        return liveMaxChgSoc;
+        return liveChargeMaxSoc;
     }
 
-    public synchronized SessionMeta archiveCurrentNow() {
-        if (livePoints.size() < 2) return null;
-        SessionMeta meta = buildMeta(livePoints, liveProtocol, liveProfile, liveChgSamples > 0);
-        writeArchiveLocked(meta, new ArrayList<>(livePoints));
+    public synchronized List<Sample> getLiveChargeSamples() {
+        return new ArrayList<>(liveChargePoints);
+    }
+
+    public synchronized SessionMeta getLiveChargeSummary() {
+        if (liveChargePoints.isEmpty()) return null;
+        return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
+    }
+
+    public synchronized List<Sample> getLiveDischargeSamples() {
+        return new ArrayList<>(liveDischargePoints);
+    }
+
+    public synchronized SessionMeta getLiveDischargeSummary() {
+        if (liveDischargePoints.isEmpty()) return null;
+        return buildMeta(liveDischargePoints, "", "", false);
+    }
+
+    // Active live cycle (follows current physical state: charging -> charge cycle, discharging -> discharge cycle)
+    public synchronized List<Sample> getLiveSamples() {
+        if (lastSampleCharging) {
+            return !liveChargePoints.isEmpty() ? new ArrayList<>(liveChargePoints) : new ArrayList<>(liveDischargePoints);
+        }
+        return !liveDischargePoints.isEmpty() ? new ArrayList<>(liveDischargePoints) : new ArrayList<>(liveChargePoints);
+    }
+
+    public synchronized SessionMeta getLiveSummary() {
+        if (lastSampleCharging) {
+            if (!liveChargePoints.isEmpty()) return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
+            if (!liveDischargePoints.isEmpty()) return buildMeta(liveDischargePoints, "", "", false);
+            return null;
+        }
+        if (!liveDischargePoints.isEmpty()) return buildMeta(liveDischargePoints, "", "", false);
+        if (!liveChargePoints.isEmpty()) return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
+        return null;
+    }
+
+    public synchronized SessionMeta archiveLiveChargeNow() {
+        if (liveChargePoints.size() < 2) return null;
+        SessionMeta meta = buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
+        writeArchiveLocked(meta, new ArrayList<>(liveChargePoints));
         notifyListeners();
         return meta;
     }
 
+    public synchronized SessionMeta archiveLiveDischargeNow() {
+        if (liveDischargePoints.size() < 2) return null;
+        SessionMeta meta = buildMeta(liveDischargePoints, "", "", false);
+        writeArchiveLocked(meta, new ArrayList<>(liveDischargePoints));
+        notifyListeners();
+        return meta;
+    }
+
+    public synchronized SessionMeta archiveCurrentNow() {
+        return isLastSampleCharging() ? archiveLiveChargeNow() : archiveLiveDischargeNow();
+    }
+
     public synchronized void clearLive() {
-        resetLiveLocked();
-        saveLiveLocked();
+        resetLiveChargeLocked();
+        resetLiveDischargeLocked();
+        saveLiveChargeLocked();
+        saveLiveDischargeLocked();
         notifyListeners();
     }
 
@@ -408,15 +531,6 @@ public final class ChargeArchiveStore {
         notifyListeners();
     }
 
-    public synchronized List<Sample> getLiveSamples() {
-        return new ArrayList<>(livePoints);
-    }
-
-    public synchronized SessionMeta getLiveSummary() {
-        if (livePoints.isEmpty()) return null;
-        return buildMeta(livePoints, liveProtocol, liveProfile, liveChgSamples > 0);
-    }
-
     public synchronized List<SessionMeta> getArchives() {
         return new ArrayList<>(archives);
     }
@@ -425,27 +539,24 @@ public final class ChargeArchiveStore {
         return readSamplesFile(sessionFile(id));
     }
 
-    private void autoArchiveLiveIfQualifiedLocked() {
-        if (liveChgSamples < AUTO_ARCHIVE_MIN_CHG_SAMPLES || livePoints.size() < AUTO_ARCHIVE_MIN_CHG_SAMPLES) {
-            return;
-        }
-        if (liveMaxChgSoc < CYCLE_COMPLETE_SOC) {
-            return;
-        }
-        // Trim any stray non-charging tail points before archiving
-        int end = livePoints.size();
-        while (end > 2 && !livePoints.get(end - 1).charging) {
-            end--;
-        }
-        List<Sample> slice = new ArrayList<>(livePoints.subList(0, end));
-        if (slice.size() < AUTO_ARCHIVE_MIN_CHG_SAMPLES) return;
-        SessionMeta meta = buildMeta(slice, liveProtocol, liveProfile, true);
+    private void autoArchiveLiveChargeIfQualifiedLocked() {
+        if (liveChargePoints.size() < AUTO_ARCHIVE_MIN_SAMPLES) return;
+        if (liveChargeMaxSoc < CYCLE_COMPLETE_SOC) return;
+        List<Sample> slice = new ArrayList<>(liveChargePoints);
+        SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true);
+        if (meta.effectiveDurationMs() < AUTO_ARCHIVE_MIN_SPAN_MS && slice.size() < 5) return;
+        writeArchiveLocked(meta, slice);
+    }
+
+    private void autoArchiveLiveDischargeIfQualifiedLocked() {
+        if (liveDischargePoints.size() < AUTO_ARCHIVE_MIN_SAMPLES) return;
+        List<Sample> slice = new ArrayList<>(liveDischargePoints);
+        SessionMeta meta = buildMeta(slice, "", "", false);
         if (meta.effectiveDurationMs() < AUTO_ARCHIVE_MIN_SPAN_MS && slice.size() < 5) return;
         writeArchiveLocked(meta, slice);
     }
 
     private void writeArchiveLocked(SessionMeta meta, List<Sample> pts) {
-        // Avoid duplicate ID collision if archived twice within same millisecond
         long id = meta.id;
         boolean exists = true;
         while (exists) {
@@ -481,34 +592,43 @@ public final class ChargeArchiveStore {
         }
     }
 
-    private void resetLiveLocked() {
-        livePoints.clear();
-        liveProtocol = "";
-        liveProfile = "";
-        liveChgSamples = 0;
-        liveMaxChgSoc = -1;
-        livePausedUnplugged = false;
-        consecutiveDischarging = 0;
+    private void resetLiveChargeLocked() {
+        liveChargePoints.clear();
+        liveChargeProtocol = "";
+        liveChargeProfile = "";
+        liveChargeMaxSoc = -1;
+        unplugDebounceCount = 0;
     }
 
-    // Preserve entire charge timeline even on multi-hour sessions by thinning oldest half 2:1 (peak-preserving)
-    private void compressOldestHalfLocked() {
-        int half = livePoints.size() / 2;
-        List<Sample> compacted = new ArrayList<>(livePoints.size() - half / 2);
+    private void resetLiveDischargeLocked() {
+        liveDischargePoints.clear();
+    }
+
+    private static int findLastValidSoc(List<Sample> pts) {
+        for (int i = pts.size() - 1; i >= 0; i--) {
+            if (pts.get(i).soc >= 0) return pts.get(i).soc;
+        }
+        return -1;
+    }
+
+    // Preserve entire cycle timeline even on multi-hour/multi-day sessions by thinning oldest half 2:1 (peak-preserving)
+    private static void compressOldestHalfLocked(List<Sample> target) {
+        int half = target.size() / 2;
+        List<Sample> compacted = new ArrayList<>(target.size() - half / 2);
         for (int i = 0; i < half; i += 2) {
             if (i + 1 < half) {
-                Sample a = livePoints.get(i);
-                Sample b = livePoints.get(i + 1);
+                Sample a = target.get(i);
+                Sample b = target.get(i + 1);
                 double pa = Double.isNaN(a.power) ? -1 : a.power;
                 double pb = Double.isNaN(b.power) ? -1 : b.power;
                 compacted.add(pb > pa ? b : a);
             } else {
-                compacted.add(livePoints.get(i));
+                compacted.add(target.get(i));
             }
         }
-        compacted.addAll(livePoints.subList(half, livePoints.size()));
-        livePoints.clear();
-        livePoints.addAll(compacted);
+        compacted.addAll(target.subList(half, target.size()));
+        target.clear();
+        target.addAll(compacted);
     }
 
     public static SessionMeta buildMeta(List<Sample> pts, String protocol, String profile, boolean chargingSession) {
@@ -525,6 +645,7 @@ public final class ChargeArchiveStore {
         double latestCellV = Double.NaN;
         double whAdded = 0.0;
         long activeDurationMs = 0L;
+        long maxIntegrateGapMs = chargingSession ? 60_000L : 120_000L;
 
         Sample prev = null;
         for (Sample s : pts) {
@@ -538,7 +659,7 @@ public final class ChargeArchiveStore {
                 cntPower++;
             }
             if (!Double.isNaN(s.current)) {
-                if (s.current > 0 && (Double.isNaN(peakCurPos) || s.current > peakCurPos)) {
+                if (chargingSession && s.current > 0 && (Double.isNaN(peakCurPos) || s.current > peakCurPos)) {
                     peakCurPos = s.current;
                 }
                 if (Math.abs(s.current) >= peakCurAbs) {
@@ -568,7 +689,7 @@ public final class ChargeArchiveStore {
             }
             if (prev != null) {
                 long dtMs = s.ts - prev.ts;
-                if (dtMs > 0 && dtMs <= 60_000L) {
+                if (dtMs > 0 && dtMs <= maxIntegrateGapMs) {
                     activeDurationMs += dtMs;
                     if (!Double.isNaN(prev.power) && !Double.isNaN(s.power)) {
                         if (!chargingSession || prev.charging || s.charging) {
@@ -579,7 +700,7 @@ public final class ChargeArchiveStore {
             }
             prev = s;
         }
-        double peakCur = !Double.isNaN(peakCurPos) ? peakCurPos : peakCurSigned;
+        double peakCur = (chargingSession && !Double.isNaN(peakCurPos)) ? peakCurPos : peakCurSigned;
         double avgPower = cntPower > 0 ? sumPower / cntPower : Double.NaN;
         double avgCur = cntCur > 0 ? sumCur / cntCur : Double.NaN;
         double avgTemp = cntTemp > 0 ? sumTemp / cntTemp : Double.NaN;
@@ -626,71 +747,124 @@ public final class ChargeArchiveStore {
     }
 
     private void loadLive() {
-        List<Sample> loaded = readSamplesFile(liveFile);
-        if (loaded.isEmpty()) return;
-        loadLiveMeta();
-        int chg = 0;
-        int maxSoc = liveMaxChgSoc;
-        for (Sample s : loaded) {
-            if (s.charging) {
-                chg++;
+        // One-time migration from legacy single-file live_session.tsv -> dual live_charge.tsv + live_discharge.tsv
+        if (!liveChargeFile.exists() && !liveDischargeFile.exists() && legacyLiveFile.exists()) {
+            migrateLegacyLiveLocked();
+        }
+
+        // 1) Load live charging cycle (NEVER wiped < 90%!)
+        long completedChargeTailTs = -1L;
+        List<Sample> chgLoaded = readSamplesFile(liveChargeFile);
+        loadLiveChargeMeta();
+        if (!chgLoaded.isEmpty()) {
+            int maxSoc = liveChargeMaxSoc;
+            for (Sample s : chgLoaded) {
                 if (s.soc >= 0 && s.soc > maxSoc) maxSoc = s.soc;
             }
-        }
-        long now = System.currentTimeMillis();
-        Sample tail = loaded.get(loaded.size() - 1);
-
-        if (chg > 0) {
-            // Charging cycle: ONLY archive & reset if it already reached 90%+ and is no longer actively charging!
+            liveChargeMaxSoc = maxSoc;
+            long now = System.currentTimeMillis();
+            Sample tail = chgLoaded.get(chgLoaded.size() - 1);
             if (maxSoc >= CYCLE_COMPLETE_SOC && (now - tail.ts > COMPLETE_REOPEN_GAP_MS || !tail.charging)) {
-                livePoints.addAll(loaded);
-                liveChgSamples = chg;
-                liveMaxChgSoc = maxSoc;
-                autoArchiveLiveIfQualifiedLocked();
-                resetLiveLocked();
-                saveLiveLocked();
-                return;
+                completedChargeTailTs = tail.ts;
+                liveChargePoints.addAll(chgLoaded);
+                autoArchiveLiveChargeIfQualifiedLocked();
+                resetLiveChargeLocked();
+                saveLiveChargeLocked();
+            } else {
+                liveChargePoints.addAll(chgLoaded);
             }
-            // Otherwise (< 90% or still charging): preserve the ongoing 0-100 cycle intact across restarts!
-            livePoints.addAll(loaded);
-            liveChgSamples = chg;
-            liveMaxChgSoc = maxSoc;
-            if (now - tail.ts > 15_000L) livePausedUnplugged = true;
-            return;
         }
 
-        // Pure discharge preview: drop if stale (> 15 min)
-        if (now - tail.ts > SESSION_GAP_MS || tail.ts > now + 60_000L) {
-            resetLiveLocked();
-            saveLiveLocked();
-            return;
+        // 2) Load live discharging cycle (NEVER wiped by time gap — 100->0% full cycle!)
+        List<Sample> disLoaded = readSamplesFile(liveDischargeFile);
+        if (!disLoaded.isEmpty()) {
+            Sample disTail = disLoaded.get(disLoaded.size() - 1);
+            if (completedChargeTailTs > 0 && disTail.ts <= completedChargeTailTs + 5_000L) {
+                // Preceded a completed 90%+ charge that finalized on reopen -> archive & roll over cleanly!
+                liveDischargePoints.addAll(disLoaded);
+                autoArchiveLiveDischargeIfQualifiedLocked();
+                resetLiveDischargeLocked();
+                saveLiveDischargeLocked();
+            } else {
+                liveDischargePoints.addAll(disLoaded);
+            }
         }
-        livePoints.addAll(loaded);
-        liveChgSamples = 0;
-        liveMaxChgSoc = -1;
-        livePausedUnplugged = false;
+
+        // Determine which cycle was most recently updated
+        long chgTailTs = liveChargePoints.isEmpty() ? -1L : liveChargePoints.get(liveChargePoints.size() - 1).ts;
+        long disTailTs = liveDischargePoints.isEmpty() ? -1L : liveDischargePoints.get(liveDischargePoints.size() - 1).ts;
+        lastSampleCharging = chgTailTs > disTailTs;
     }
 
-    private void loadLiveMeta() {
-        if (!liveMetaFile.exists()) return;
+    private void migrateLegacyLiveLocked() {
+        List<Sample> legacy = readSamplesFile(legacyLiveFile);
+        String legProto = "";
+        String legProf = "";
+        int legMaxSoc = -1;
+        if (legacyLiveMetaFile.exists()) {
+            try {
+                JSONObject o = new JSONObject(readText(legacyLiveMetaFile));
+                legProto = o.optString("protocol", "");
+                legProf = o.optString("profile", "");
+                legMaxSoc = o.optInt("maxChgSoc", -1);
+            } catch (Exception ignored) {}
+        }
+        List<Sample> chg = new ArrayList<>();
+        List<Sample> dis = new ArrayList<>();
+        for (Sample s : legacy) {
+            if (s.charging) {
+                chg.add(s);
+                if (s.soc >= 0 && s.soc > legMaxSoc) legMaxSoc = s.soc;
+            } else {
+                dis.add(s);
+            }
+        }
+        if (!chg.isEmpty()) {
+            liveChargePoints.addAll(chg);
+            liveChargeProtocol = legProto;
+            liveChargeProfile = legProf;
+            liveChargeMaxSoc = legMaxSoc;
+            saveLiveChargeLocked();
+            liveChargePoints.clear();
+        }
+        if (!dis.isEmpty()) {
+            liveDischargePoints.addAll(dis);
+            saveLiveDischargeLocked();
+            liveDischargePoints.clear();
+        }
+        //noinspection ResultOfMethodCallIgnored
+        legacyLiveFile.delete();
+        //noinspection ResultOfMethodCallIgnored
+        legacyLiveMetaFile.delete();
+    }
+
+    private void loadLiveChargeMeta() {
+        if (!liveChargeMetaFile.exists()) return;
         try {
-            JSONObject o = new JSONObject(readText(liveMetaFile));
-            liveProtocol = o.optString("protocol", "");
-            liveProfile = o.optString("profile", "");
-            liveMaxChgSoc = o.optInt("maxChgSoc", -1);
-            livePausedUnplugged = o.optBoolean("pausedUnplugged", false);
+            JSONObject o = new JSONObject(readText(liveChargeMetaFile));
+            liveChargeProtocol = o.optString("protocol", "");
+            liveChargeProfile = o.optString("profile", "");
+            liveChargeMaxSoc = o.optInt("maxChgSoc", -1);
         } catch (Exception ignored) {}
     }
 
-    private void saveLiveLocked() {
-        writeSamplesFile(liveFile, livePoints);
+    private void saveLiveChargeLocked() {
+        writeSamplesFile(liveChargeFile, liveChargePoints);
         try {
             JSONObject o = new JSONObject();
-            o.put("protocol", liveProtocol);
-            o.put("profile", liveProfile);
-            o.put("maxChgSoc", liveMaxChgSoc);
-            o.put("pausedUnplugged", livePausedUnplugged);
-            writeTextAtomic(liveMetaFile, o.toString());
+            o.put("protocol", liveChargeProtocol);
+            o.put("profile", liveChargeProfile);
+            o.put("maxChgSoc", liveChargeMaxSoc);
+            writeTextAtomic(liveChargeMetaFile, o.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private void saveLiveDischargeLocked() {
+        writeSamplesFile(liveDischargeFile, liveDischargePoints);
+        try {
+            JSONObject o = new JSONObject();
+            o.put("count", liveDischargePoints.size());
+            writeTextAtomic(liveDischargeMetaFile, o.toString());
         } catch (Exception ignored) {}
     }
 
@@ -766,7 +940,7 @@ public final class ChargeArchiveStore {
 
     private static int parseIntOpt(String s, int def) {
         if (s == null || s.isEmpty()) return def;
-        try { return Integer.parseInt(s); } catch (NumberFormatException e) { return def; }
+        try { return Integer.parseInt(s.trim()); } catch (NumberFormatException e) { return def; }
     }
 
     private static String fmtOpt(double v) {

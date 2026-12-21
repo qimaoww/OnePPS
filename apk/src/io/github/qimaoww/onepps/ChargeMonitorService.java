@@ -353,8 +353,12 @@ public class ChargeMonitorService extends Service {
             }
             text = sub.length() > 0 ? sub.toString() : "后台持续记录充电曲线";
         } else {
-            title = "后台保活中 · 待机" + (soc >= 0 ? (" · " + soc + "%") : "");
-            text = "接入充电器自动记录完整充电曲线（已存档 " + store.getArchives().size() + "/" + store.getMaxArchives() + "）";
+            ChargeArchiveStore.SessionMeta disMeta = store.getLiveDischargeSummary();
+            String socSpan = (disMeta != null && disMeta.startSoc >= 0 && disMeta.endSoc >= 0 && disMeta.startSoc != disMeta.endSoc)
+                    ? (disMeta.startSoc + "→" + disMeta.endSoc + "%")
+                    : (soc >= 0 ? (soc + "%") : "");
+            title = "后台保活中 · 耗电" + (socSpan.isEmpty() ? "" : (" " + socSpan));
+            text = "0–100% 充放电周期持续记录（已存档 " + store.getArchives().size() + "/" + store.getMaxArchives() + "）";
         }
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
