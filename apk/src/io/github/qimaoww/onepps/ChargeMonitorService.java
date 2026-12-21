@@ -36,7 +36,8 @@ public class ChargeMonitorService extends Service {
     private static final String CHANNEL_ID = "onepps_charge_monitor";
     private static final int NOTIF_ID = 1101;
     private static final long POLL_CHARGING_MS = 3000L;
-    private static final long POLL_IDLE_MS = 30_000L;
+    private static final long POLL_IDLE_SCREEN_ON_MS = 15_000L;
+    private static final long POLL_IDLE_SCREEN_OFF_MS = 30_000L;
 
     public interface StateListener {
         void onKeepAliveStateChanged(boolean enabled, boolean running);
@@ -186,7 +187,7 @@ public class ChargeMonitorService extends Service {
             return START_NOT_STICKY;
         }
 
-        Notification notif = buildNotification("后台保活中 · 待机监测", "接入充电器自动记录完整曲线");
+        Notification notif = buildNotification("正在读取电池数据…", "实时监测功率、电流与电压", null, null);
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
@@ -233,7 +234,18 @@ public class ChargeMonitorService extends Service {
     private void scheduleNextPoll(boolean charging) {
         if (!running || mainHandler == null) return;
         mainHandler.removeCallbacks(pollRunnable);
-        mainHandler.postDelayed(pollRunnable, charging ? POLL_CHARGING_MS : POLL_IDLE_MS);
+        long delay;
+        if (charging) {
+            delay = POLL_CHARGING_MS;
+        } else {
+            boolean screenOn = true;
+            try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) screenOn = pm.isInteractive();
+            } catch (Exception ignored) {}
+            delay = screenOn ? POLL_IDLE_SCREEN_ON_MS : POLL_IDLE_SCREEN_OFF_MS;
+        }
+        mainHandler.postDelayed(pollRunnable, delay);
     }
 
     private void triggerPollNow(boolean forceNotif) {
@@ -318,52 +330,160 @@ public class ChargeMonitorService extends Service {
                 tempC, soc, charging, proto, profile, usbPSample, cellVSample);
 
         long now = System.currentTimeMillis();
-        if (forceNotif || now - lastNotifUpdateMs >= (charging ? 5000L : 25_000L)) {
+        if (forceNotif || now - lastNotifUpdateMs >= (charging ? 2500L : 10_000L)) {
             lastNotifUpdateMs = now;
-            updateNotification(charging, pW, signedCurA, tempC, soc, proto, profile);
+            updateNotification(charging, pW, signedCurA, displayBattV, c1, c2,
+                    usbVSample, usbPSample, tempC, soc, proto, profile);
         }
         return charging;
     }
 
-    private void updateNotification(boolean charging, double pW, double curA, double tempC,
-                                    int soc, String proto, String profile) {
-        String title;
-        String text;
-        if (charging) {
-            StringBuilder t = new StringBuilder("充电中");
-            if (!Double.isNaN(pW)) t.append(" · ").append(String.format(Locale.US, pW >= 10 ? "%.1fW" : "%.2fW", pW));
-            if (!Double.isNaN(curA)) t.append(" · ").append(String.format(Locale.US, "%+.2fA", curA));
-            if (soc >= 0) t.append(" · ").append(soc).append('%');
-            title = t.toString();
+    private void updateNotification(boolean charging, double pW, double curA,
+                                    double battV, double c1, double c2,
+                                    double usbV, double usbP,
+                                    double tempC, int soc, String proto, String profile) {
+        StringBuilder titleSb = new StringBuilder(charging ? "充电 " : "放电 ");
+        if (!Double.isNaN(pW)) {
+            titleSb.append(String.format(Locale.US, pW >= 10.0 ? "%.1fW" : "%.2fW", pW));
+        } else {
+            titleSb.append("—");
+        }
+        if (!Double.isNaN(curA)) {
+            titleSb.append(" · ").append(String.format(Locale.US, "%+.2fA", curA));
+        }
+        if (soc >= 0) {
+            titleSb.append(" · ").append(soc).append('%');
+        }
+        String title = titleSb.toString();
 
-            StringBuilder sub = new StringBuilder();
-            if (proto != null && !proto.isEmpty() && !"未连接".equals(proto)) sub.append(proto);
+        // Compact 1-line summary (collapsed notification): battery voltage + temp + key context
+        StringBuilder compact = new StringBuilder();
+        if (!Double.isNaN(battV) && battV > 2.0) {
+            compact.append("电压 ").append(String.format(Locale.US, "%.2fV", battV));
+        }
+        if (!Double.isNaN(tempC)) {
+            if (compact.length() > 0) compact.append(" · ");
+            compact.append(String.format(Locale.US, "%.1f°C", tempC));
+        }
+        if (charging) {
+            String shortProto = shortenProto(proto);
+            if (!shortProto.isEmpty()) {
+                if (compact.length() > 0) compact.append(" · ");
+                compact.append(shortProto);
+            }
             if (profile != null && !profile.isEmpty()) {
-                if (sub.length() > 0) sub.append(" · ");
-                sub.append(profile);
+                if (compact.length() > 0) compact.append(" ");
+                compact.append(profile.replace(" ", ""));
+            } else if (!Double.isNaN(usbV) && usbV > 3.5) {
+                if (compact.length() > 0) compact.append(" · ");
+                compact.append("USB ").append(String.format(Locale.US, "%.2fV", usbV));
             }
-            if (!Double.isNaN(tempC)) {
-                if (sub.length() > 0) sub.append(" · ");
-                sub.append(String.format(Locale.US, "%.1f°C", tempC));
-            }
-            ChargeArchiveStore.SessionMeta meta = store.getLiveSummary();
-            if (meta != null && meta.whAdded >= 0.01) {
-                if (sub.length() > 0) sub.append(" · ");
-                sub.append(String.format(Locale.US, "+%.2fWh", meta.whAdded));
-            }
-            text = sub.length() > 0 ? sub.toString() : "后台持续记录充电曲线";
         } else {
             ChargeArchiveStore.SessionMeta disMeta = store.getLiveDischargeSummary();
-            String socSpan = (disMeta != null && disMeta.startSoc >= 0 && disMeta.endSoc >= 0 && disMeta.startSoc != disMeta.endSoc)
-                    ? (disMeta.startSoc + "→" + disMeta.endSoc + "%")
-                    : (soc >= 0 ? (soc + "%") : "");
-            title = "后台保活中 · 耗电" + (socSpan.isEmpty() ? "" : (" " + socSpan));
-            text = "0–100% 充放电周期持续记录（已存档 " + store.getArchives().size() + "/" + store.getMaxArchives() + "）";
+            if (disMeta != null && disMeta.startSoc >= 0 && disMeta.endSoc >= 0 && disMeta.startSoc != disMeta.endSoc) {
+                if (compact.length() > 0) compact.append(" · ");
+                compact.append("周期 ").append(disMeta.startSoc).append("→").append(disMeta.endSoc).append('%');
+            } else if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
+                if (compact.length() > 0) compact.append(" · ");
+                compact.append(String.format(Locale.US, "Δ%.0fmV", Math.abs(c1 - c2) * 1000.0));
+            }
         }
+        String content = compact.length() > 0 ? compact.toString() : "实时监测电池状态";
+
+        // Expanded 2-line rich telemetry (BigTextStyle): dual-cell voltages + USB input / cycle Wh
+        StringBuilder line1 = new StringBuilder();
+        if (!Double.isNaN(battV) && battV > 2.0) {
+            line1.append("电池 ").append(String.format(Locale.US, "%.3fV", battV));
+        }
+        if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
+            line1.append(String.format(Locale.US, "（电芯 %.3f / %.3fV）", c1, c2));
+        }
+        if (!Double.isNaN(tempC)) {
+            if (line1.length() > 0) line1.append(" · ");
+            line1.append(String.format(Locale.US, "%.1f°C", tempC));
+        }
+
+        StringBuilder line2 = new StringBuilder();
+        if (charging) {
+            if (!Double.isNaN(usbV) && usbV > 3.5) {
+                line2.append("USB ").append(String.format(Locale.US, "%.2fV", usbV));
+                if (!Double.isNaN(usbP) && usbP > 0.1) {
+                    line2.append(" / ").append(String.format(Locale.US, usbP >= 10.0 ? "%.1fW" : "%.2fW", usbP));
+                }
+            }
+            String shortProto = shortenProto(proto);
+            if (!shortProto.isEmpty()) {
+                if (line2.length() > 0) line2.append(" · ");
+                line2.append(shortProto);
+            }
+            if (profile != null && !profile.isEmpty()) {
+                if (line2.length() > 0) line2.append(" ");
+                line2.append(profile);
+            }
+            ChargeArchiveStore.SessionMeta chgMeta = store.getLiveChargeSummary();
+            if (chgMeta != null) {
+                if (chgMeta.startSoc >= 0 && chgMeta.endSoc >= 0 && chgMeta.startSoc != chgMeta.endSoc) {
+                    if (line2.length() > 0) line2.append(" · ");
+                    line2.append(chgMeta.startSoc).append("→").append(chgMeta.endSoc).append('%');
+                }
+                if (chgMeta.whAdded >= 0.01) {
+                    if (line2.length() > 0) line2.append(" · ");
+                    line2.append(String.format(Locale.US, "+%.2fWh", chgMeta.whAdded));
+                }
+            }
+        } else {
+            ChargeArchiveStore.SessionMeta disMeta = store.getLiveDischargeSummary();
+            if (disMeta != null && disMeta.startSoc >= 0 && disMeta.endSoc >= 0) {
+                line2.append("本周期 ");
+                if (disMeta.startSoc != disMeta.endSoc) {
+                    line2.append(disMeta.startSoc).append("→").append(disMeta.endSoc).append('%');
+                } else {
+                    line2.append(disMeta.endSoc).append('%');
+                }
+                if (disMeta.whAdded >= 0.01) {
+                    line2.append(" · ").append(String.format(Locale.US, "-%.2fWh", disMeta.whAdded));
+                }
+            }
+            if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
+                double diffMv = Math.abs(c1 - c2) * 1000.0;
+                double maxCell = Math.max(c1, c2);
+                if (maxCell >= 4.585) {
+                    if (line2.length() > 0) line2.append(" · ");
+                    line2.append(String.format(Locale.US, "⚠ 电芯过压 %.3fV", maxCell));
+                } else if (diffMv >= 120.0) {
+                    if (line2.length() > 0) line2.append(" · ");
+                    line2.append(String.format(Locale.US, "⚠ 压差 %.0fmV", diffMv));
+                }
+            }
+            if (line2.length() > 0) line2.append(" · ");
+            line2.append("存档 ").append(store.getArchives().size()).append('/').append(store.getMaxArchives());
+        }
+
+        String bigText;
+        if (line1.length() > 0 && line2.length() > 0) {
+            bigText = line1 + "\n" + line2;
+        } else if (line1.length() > 0) {
+            bigText = line1.toString();
+        } else {
+            bigText = content;
+        }
+
+        String subText = charging
+                ? (profile != null && !profile.isEmpty() ? profile : shortenProto(proto))
+                : (profile != null && !profile.isEmpty() ? profile : null);
+
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
-            nm.notify(NOTIF_ID, buildNotification(title, text));
+            nm.notify(NOTIF_ID, buildNotification(title, content, bigText, subText));
         }
+    }
+
+    private static String shortenProto(String proto) {
+        if (proto == null || proto.isEmpty() || "未连接".equals(proto)) return "";
+        if ("PPS 快充".equals(proto)) return "PPS";
+        if ("PD 快充".equals(proto)) return "PD";
+        if ("UFCS 快充".equals(proto)) return "UFCS";
+        return proto;
     }
 
     private void ensureNotificationChannel() {
@@ -371,7 +491,7 @@ public class ChargeMonitorService extends Service {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
             NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "充电记录后台保活", NotificationManager.IMPORTANCE_LOW);
+                    CHANNEL_ID, "实时电池与充放电监测", NotificationManager.IMPORTANCE_LOW);
             ch.setShowBadge(false);
             ch.enableLights(false);
             ch.enableVibration(false);
@@ -380,7 +500,7 @@ public class ChargeMonitorService extends Service {
         }
     }
 
-    private Notification buildNotification(String title, String content) {
+    private Notification buildNotification(String title, String content, String bigText, String subText) {
         Intent openIntent = new Intent(this, ChargeHistoryActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
@@ -394,12 +514,21 @@ public class ChargeMonitorService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         b.setSmallIcon(R.mipmap.ic_launcher)
+                .setColor(0xFF245CF3)
                 .setContentTitle(title)
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .addAction(new Notification.Action.Builder(null, "关闭保活", stopPi).build());
+        if (subText != null && !subText.isEmpty()) {
+            b.setSubText(subText);
+        }
+        if (bigText != null && !bigText.isEmpty()) {
+            b.setStyle(new Notification.BigTextStyle().bigText(bigText));
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
