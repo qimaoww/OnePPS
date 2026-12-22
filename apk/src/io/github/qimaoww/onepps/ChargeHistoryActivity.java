@@ -907,7 +907,12 @@ public class ChargeHistoryActivity extends Activity
         archiveTabChargeBtn.setOnClickListener(v -> {
             archiveTabUserPinned = true;
             archiveTabCharging = true;
-            selectedArchiveId = SEL_LIVE_CHARGE;
+            if (store.getLiveChargeSummary() != null) {
+                selectedArchiveId = SEL_LIVE_CHARGE;
+            } else {
+                List<ChargeArchiveStore.SessionMeta> chgs = store.getArchives(true);
+                selectedArchiveId = chgs.isEmpty() ? SEL_LIVE_CHARGE : chgs.get(0).id;
+            }
             refreshView();
         });
         segWrap.addView(archiveTabChargeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
@@ -1061,8 +1066,17 @@ public class ChargeHistoryActivity extends Activity
                 }
             }
             if (activeMeta == null) {
-                selectedArchiveId = archiveTabCharging ? SEL_LIVE_CHARGE : SEL_LIVE_DISCHARGE;
+                if (archiveTabCharging && store.getLiveChargeSummary() == null && !chgArchives.isEmpty()) {
+                    selectedArchiveId = chgArchives.get(0).id;
+                    activeMeta = chgArchives.get(0);
+                } else {
+                    selectedArchiveId = archiveTabCharging ? SEL_LIVE_CHARGE : SEL_LIVE_DISCHARGE;
+                }
             }
+        } else if (archiveTabCharging && store.getLiveChargeSummary() == null && !chgArchives.isEmpty()) {
+            // Charging session just ended and was archived (or unplugged on Charging tab): show latest archive cleanly
+            selectedArchiveId = chgArchives.get(0).id;
+            activeMeta = chgArchives.get(0);
         }
 
         boolean isLive = (selectedArchiveId < 0);
@@ -1087,7 +1101,7 @@ public class ChargeHistoryActivity extends Activity
         archiveNowBtn.setAlpha(archiveBtnCount >= 2 ? 1.0f : 0.45f);
 
         boolean chargingCycle = activeMeta != null ? activeMeta.chargingSession : viewingChargeLive;
-        boolean liveActivelySampling = isLive && (chargingCycle ? !store.isChargeCyclePaused() : !store.isDischargeCyclePaused());
+        boolean liveActivelySampling = isLive && (chargingCycle ? store.isLastSampleCharging() : !store.isDischargeCyclePaused());
         renderHeaderAndMetrics(activeMeta, pts, isLive, chargingCycle);
         renderKeepAliveRow();
         scopeCanvas.setLiveMode(liveActivelySampling);
@@ -1133,19 +1147,15 @@ public class ChargeHistoryActivity extends Activity
         }
 
         ChargeArchiveStore.Sample last = pts.get(pts.size() - 1);
-        boolean chargePaused = isLive && chargingCycle && store.isChargeCyclePaused();
         boolean dischargePaused = isLive && !chargingCycle && store.isDischargeCyclePaused();
 
         // 1. Status bar (State + short crisp protocol/profile badge + active duration)
         if (!isLive) {
             setStatusDot(chargingCycle ? Color.parseColor("#FFD479") : Color.parseColor("#93C5FD"));
             scopeStateText.setText(chargingCycle ? "充电存档" : "耗电存档");
-        } else if (chargePaused) {
-            setStatusDot(Color.parseColor("#FFD479"));
-            scopeStateText.setText("充电待续");
         } else if (dischargePaused) {
-            setStatusDot(Color.parseColor("#FFD479"));
-            scopeStateText.setText("耗电暂挂");
+            setStatusDot(Color.parseColor("#93C5FD"));
+            scopeStateText.setText("当前耗电");
         } else if (chargingCycle) {
             setStatusDot(pal.meterMint);
             scopeStateText.setText("充电中");
@@ -1282,26 +1292,37 @@ public class ChargeHistoryActivity extends Activity
         boolean selLive = (selectedArchiveId < 0);
         if (archiveTabCharging) {
             ChargeArchiveStore.SessionMeta liveChg = store.getLiveChargeSummary();
-            boolean paused = store.isChargeCyclePaused();
-            String liveTitle = paused ? "当前充电 · 待续(<90%)" : "当前充电";
-            addArchiveRow(
-                    liveTitle,
-                    liveChg == null ? "暂无充电采样" : buildArchiveSubline(liveChg),
-                    selLive ? "查看中" : "实时",
-                    selLive,
-                    () -> {
-                        archiveTabUserPinned = true;
-                        selectedArchiveId = SEL_LIVE_CHARGE;
-                        refreshView();
-                    },
-                    null
-            );
+            if (liveChg != null) {
+                addArchiveRow(
+                        "当前充电",
+                        buildArchiveSubline(liveChg),
+                        selLive ? "查看中" : "实时",
+                        selLive,
+                        () -> {
+                            archiveTabUserPinned = true;
+                            selectedArchiveId = SEL_LIVE_CHARGE;
+                            refreshView();
+                        },
+                        null
+                );
+            } else if (archives.isEmpty()) {
+                addArchiveRow(
+                        "当前充电",
+                        "未接入充电器",
+                        "等待",
+                        selLive,
+                        () -> {
+                            archiveTabUserPinned = true;
+                            selectedArchiveId = SEL_LIVE_CHARGE;
+                            refreshView();
+                        },
+                        null
+                );
+            }
         } else {
             ChargeArchiveStore.SessionMeta liveDis = store.getLiveDischargeSummary();
-            boolean paused = store.isDischargeCyclePaused();
-            String liveTitle = paused ? "当前耗电 · 暂挂(<90%)" : "当前耗电";
             addArchiveRow(
-                    liveTitle,
+                    "当前耗电",
                     liveDis == null ? "暂无耗电采样" : buildArchiveSubline(liveDis),
                     selLive ? "查看中" : "实时",
                     selLive,
@@ -1572,16 +1593,7 @@ public class ChargeHistoryActivity extends Activity
     private static long computeActiveElapsedMs(List<ChargeArchiveStore.Sample> pts, int upToIndex, boolean chargingCycle) {
         if (pts == null || pts.size() < 2 || upToIndex <= 0) return 0L;
         int end = Math.min(upToIndex, pts.size() - 1);
-        long wall = Math.max(0L, pts.get(end).ts - pts.get(0).ts);
-        if (!chargingCycle) {
-            return wall;
-        }
-        long sum = 0L;
-        for (int i = 1; i <= end; i++) {
-            long dt = pts.get(i).ts - pts.get(i - 1).ts;
-            if (dt > 0 && dt <= 60_000L) sum += dt;
-        }
-        return sum > 0L ? sum : wall;
+        return Math.max(0L, pts.get(end).ts - pts.get(0).ts);
     }
 
     private static String formatElapsedCompact(long ms) {

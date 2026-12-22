@@ -119,10 +119,7 @@ public final class ChargeArchiveStore {
 
         public long effectiveDurationMs() {
             long wall = Math.max(0L, endTs - startTs);
-            if (!chargingSession) {
-                return Math.max(activeDurationMs, wall);
-            }
-            return activeDurationMs > 0 ? activeDurationMs : wall;
+            return Math.max(activeDurationMs, wall);
         }
 
         JSONObject toJson() throws Exception {
@@ -218,7 +215,6 @@ public final class ChargeArchiveStore {
     private String liveChargeProtocol = "";
     private String liveChargeProfile = "";
     private int liveChargeMaxSoc = -1;
-    private int liveChargeBurstStartIdx = -1;
     private boolean lastSampleCharging = false;
     private int unplugDebounceCount = 0;
 
@@ -304,34 +300,10 @@ public final class ChargeArchiveStore {
                 unplugDebounceCount = 0;
 
                 Sample lastChg = liveChargePoints.isEmpty() ? null : liveChargePoints.get(liveChargePoints.size() - 1);
-                // If returning after a break (>2m) from an earlier charging burst, evaluate that previous burst first
+                // If returning after a break (>2m) from an earlier charging session, finalize that previous session first
                 if (lastChg != null && (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS || ts < lastChg.ts)) {
-                    if (liveChargeBurstStartIdx >= 0 && liveChargeBurstStartIdx < liveChargePoints.size()) {
-                        trimBriefBurstLocked(liveChargeBurstStartIdx);
-                        liveChargeBurstStartIdx = -1;
-                        lastChg = liveChargePoints.isEmpty() ? null : liveChargePoints.get(liveChargePoints.size() - 1);
-                    }
-                    // If an earlier valid charging cycle ALREADY reached 90%+, archive it & start a fresh cycle!
-                    if (lastChg != null && liveChargeMaxSoc >= CYCLE_COMPLETE_SOC) {
-                        long completedEndTs = lastChg.ts;
-                        autoArchiveLiveChargeIfQualifiedLocked();
-                        resetLiveChargeLocked();
-                        lastChg = null;
-                        // Also finalize any discharge cycle that preceded that completed 90%+ charge
-                        if (!liveDischargePoints.isEmpty()) {
-                            Sample lastDis = liveDischargePoints.get(liveDischargePoints.size() - 1);
-                            if (lastDis.ts <= completedEndTs + 5_000L) {
-                                autoArchiveLiveDischargeIfQualifiedLocked();
-                                resetLiveDischargeLocked();
-                                saveLiveDischargeLocked();
-                            }
-                        }
-                    }
-                }
-
-                // Mark where this new plug-in charging burst starts (used to ignore brief plug-ins on unplug)
-                if (liveChargeBurstStartIdx < 0) {
-                    liveChargeBurstStartIdx = liveChargePoints.size();
+                    finalizeLiveChargeLocked(true);
+                    lastChg = null;
                 }
 
                 if (soc >= 0 && soc > liveChargeMaxSoc) {
@@ -349,9 +321,6 @@ public final class ChargeArchiveStore {
                     liveChargePoints.add(next);
                     if (liveChargePoints.size() > MAX_SESSION_POINTS) {
                         compressOldestHalfLocked(liveChargePoints);
-                        if (liveChargeBurstStartIdx > 0) {
-                            liveChargeBurstStartIdx = Math.max(0, liveChargeBurstStartIdx / 2);
-                        }
                     }
                 }
                 saveLiveChargeLocked();
@@ -360,63 +329,28 @@ public final class ChargeArchiveStore {
                 // Discharging / unplugged
                 lastSampleCharging = false;
 
-                // 1) If we just unplugged from a charging burst, debounce then either discard brief charge or finalize 90%+ cycle
-                boolean hasActiveBurst = liveChargeBurstStartIdx >= 0 && liveChargeBurstStartIdx < liveChargePoints.size();
-                boolean hasCompletePending = !liveChargePoints.isEmpty() && liveChargeMaxSoc >= CYCLE_COMPLETE_SOC;
-                if (hasActiveBurst || hasCompletePending) {
+                // 1) If we just unplugged from a charging session, debounce briefly (absorbs PD/PPS re-handshake),
+                //    then discard brief accidental plug-ins or immediately archive valid charging sessions.
+                if (!liveChargePoints.isEmpty()) {
                     unplugDebounceCount++;
                     Sample lastChg = liveChargePoints.get(liveChargePoints.size() - 1);
                     boolean longBreak = (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS || ts < lastChg.ts);
                     if (unplugDebounceCount < UNPLUG_DEBOUNCE_SAMPLES && !longBreak) {
-                        // Wait for debounce confirmation before finalizing or trimming
                         return;
                     }
                     unplugDebounceCount = 0;
-
-                    boolean trimmedBrief = false;
-                    if (hasActiveBurst) {
-                        trimmedBrief = trimBriefBurstLocked(liveChargeBurstStartIdx);
-                        liveChargeBurstStartIdx = -1;
-                        saveLiveChargeLocked();
-                    }
-
-                    // Only roll over 90%+ cycle if this was a REAL (non-brief) charging session
-                    if (!trimmedBrief && !liveChargePoints.isEmpty() && liveChargeMaxSoc >= CYCLE_COMPLETE_SOC) {
-                        autoArchiveLiveChargeIfQualifiedLocked();
-                        resetLiveChargeLocked();
-                        saveLiveChargeLocked();
-
-                        // Completed a real 90%+ charge -> finalize previous discharge cycle and start a fresh 100->0% cycle!
-                        if (!liveDischargePoints.isEmpty()) {
-                            autoArchiveLiveDischargeIfQualifiedLocked();
-                            resetLiveDischargeLocked();
-                        }
-                    }
+                    finalizeLiveChargeLocked(false);
                 } else {
                     unplugDebounceCount = 0;
                 }
 
                 // 2) Offline 90%+ recharge detection: if App was killed while phone charged to 90%+,
-                //    detect the SoC jump to >= 90% and roll over to a new discharge (and charge) cycle!
+                //    detect the SoC jump to >= 90% and roll over to a new discharge cycle!
                 if (!liveDischargePoints.isEmpty() && soc >= CYCLE_COMPLETE_SOC) {
                     int lastDisSoc = findLastValidSoc(liveDischargePoints);
                     if (lastDisSoc >= 0 && soc >= lastDisSoc + OFFLINE_RECHARGE_JUMP_SOC) {
                         autoArchiveLiveDischargeIfQualifiedLocked();
                         resetLiveDischargeLocked();
-                        if (!liveChargePoints.isEmpty()) {
-                            Sample lastChg = liveChargePoints.get(liveChargePoints.size() - 1);
-                            if (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS) {
-                                // Phone completed a 90%+ charge offline; roll over stale pre-90% charge record
-                                if (liveChargePoints.size() >= AUTO_ARCHIVE_MIN_SAMPLES) {
-                                    SessionMeta staleMeta = buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
-                                    if (staleMeta.effectiveDurationMs() >= AUTO_ARCHIVE_MIN_SPAN_MS || liveChargePoints.size() >= 5) {
-                                        writeArchiveLocked(staleMeta, new ArrayList<>(liveChargePoints));
-                                    }
-                                }
-                                resetLiveChargeLocked();
-                                saveLiveChargeLocked();
-                            }
-                        }
                     }
                 }
 
@@ -444,7 +378,7 @@ public final class ChargeArchiveStore {
     }
 
     public synchronized boolean isChargeCyclePaused() {
-        return !liveChargePoints.isEmpty() && !lastSampleCharging;
+        return false;
     }
 
     public synchronized boolean isDischargeCyclePaused() {
@@ -453,7 +387,7 @@ public final class ChargeArchiveStore {
 
     // Legacy compatibility alias
     public synchronized boolean isCyclePaused() {
-        return isChargeCyclePaused();
+        return false;
     }
 
     public synchronized int getLiveChargeMaxSoc() {
@@ -599,13 +533,35 @@ public final class ChargeArchiveStore {
         return readSamplesFile(sessionFile(id));
     }
 
-    private void autoArchiveLiveChargeIfQualifiedLocked() {
-        if (liveChargePoints.size() < AUTO_ARCHIVE_MIN_SAMPLES) return;
-        if (liveChargeMaxSoc < CYCLE_COMPLETE_SOC) return;
-        List<Sample> slice = new ArrayList<>(liveChargePoints);
-        SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true);
-        if (meta.effectiveDurationMs() < AUTO_ARCHIVE_MIN_SPAN_MS && slice.size() < 5) return;
-        writeArchiveLocked(meta, slice);
+    /**
+     * Finalize the current plug-in charging session:
+     * - Brief accidental plug-ins (< 60s AND < +2% SoC gain, or < 2 samples) are discarded cleanly.
+     * - Valid charging sessions are immediately archived as one complete charging record.
+     * - If a valid charging session reached >= 90%, it also rolls over the 100->0% discharge cycle.
+     */
+    private void finalizeLiveChargeLocked(boolean checkDischargeTimestamp) {
+        if (liveChargePoints.isEmpty()) return;
+        Sample tail = liveChargePoints.get(liveChargePoints.size() - 1);
+        long completedEndTs = tail.ts;
+        boolean brief = isBriefChargeSession(liveChargePoints);
+        boolean reached90 = !brief && liveChargeMaxSoc >= CYCLE_COMPLETE_SOC;
+        if (!brief) {
+            List<Sample> slice = new ArrayList<>(liveChargePoints);
+            SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true);
+            writeArchiveLocked(meta, slice);
+        }
+        resetLiveChargeLocked();
+        saveLiveChargeLocked();
+
+        if (reached90 && !liveDischargePoints.isEmpty()) {
+            boolean shouldRollDischarge = !checkDischargeTimestamp
+                    || liveDischargePoints.get(liveDischargePoints.size() - 1).ts <= completedEndTs + 5_000L;
+            if (shouldRollDischarge) {
+                autoArchiveLiveDischargeIfQualifiedLocked();
+                resetLiveDischargeLocked();
+                saveLiveDischargeLocked();
+            }
+        }
     }
 
     private void autoArchiveLiveDischargeIfQualifiedLocked() {
@@ -674,23 +630,21 @@ public final class ChargeArchiveStore {
         liveChargeProtocol = "";
         liveChargeProfile = "";
         liveChargeMaxSoc = -1;
-        liveChargeBurstStartIdx = -1;
         unplugDebounceCount = 0;
     }
 
     /**
-     * Discard a brief plug-in burst (< 60s active charging AND < +2% SoC gain) so accidental/quick
-     * plug-ins never create junk charge records or reset an ongoing discharge cycle.
-     * Returns true if the burst was brief and trimmed.
+     * Brief plug-in detector: < 2 samples, OR (< 60s total/active charging AND < +2% SoC gain).
+     * Brief plug-ins are completely ignored and never create charge records or reset discharge cycles.
      */
-    private boolean trimBriefBurstLocked(int startIdx) {
-        if (startIdx < 0 || startIdx >= liveChargePoints.size()) return false;
-        List<Sample> burst = liveChargePoints.subList(startIdx, liveChargePoints.size());
+    private static boolean isBriefChargeSession(List<Sample> pts) {
+        if (pts == null || pts.size() < 2) return true;
         long activeMs = 0L;
+        long wallMs = Math.max(0L, pts.get(pts.size() - 1).ts - pts.get(0).ts);
         int firstSoc = -1;
         int maxSoc = -1;
         Sample prev = null;
-        for (Sample s : burst) {
+        for (Sample s : pts) {
             if (s.soc >= 0) {
                 if (firstSoc < 0) firstSoc = s.soc;
                 if (s.soc > maxSoc) maxSoc = s.soc;
@@ -701,21 +655,9 @@ public final class ChargeArchiveStore {
             }
             prev = s;
         }
+        long spanMs = Math.max(activeMs, wallMs);
         int socGain = (firstSoc >= 0 && maxSoc >= 0) ? (maxSoc - firstSoc) : 0;
-        if (activeMs < MIN_VALID_CHARGE_DURATION_MS && socGain < MIN_VALID_CHARGE_SOC_GAIN) {
-            burst.clear();
-            if (liveChargePoints.isEmpty()) {
-                resetLiveChargeLocked();
-            } else {
-                int recomputedMax = -1;
-                for (Sample s : liveChargePoints) {
-                    if (s.soc >= 0 && s.soc > recomputedMax) recomputedMax = s.soc;
-                }
-                liveChargeMaxSoc = recomputedMax;
-            }
-            return true;
-        }
-        return false;
+        return spanMs < MIN_VALID_CHARGE_DURATION_MS && socGain < MIN_VALID_CHARGE_SOC_GAIN;
     }
 
     private void resetLiveDischargeLocked() {
@@ -870,33 +812,33 @@ public final class ChargeArchiveStore {
             migrateLegacyLiveLocked();
         }
 
-        // 1) Load live charging cycle (trim stale brief bursts; NEVER wipe real < 90% cycles!)
+        // 1) Load live charging session: if it already ended (>2m ago or non-charging tail),
+        //    finalize it immediately (discard if brief, archive if valid). Never keep a dangling "paused" charge!
         long completedChargeTailTs = -1L;
         List<Sample> chgLoaded = readSamplesFile(liveChargeFile);
         loadLiveChargeMeta();
         if (!chgLoaded.isEmpty()) {
             liveChargePoints.addAll(chgLoaded);
+            int maxSoc = -1;
+            for (Sample s : liveChargePoints) {
+                if (s.soc >= 0 && s.soc > maxSoc) maxSoc = s.soc;
+            }
+            liveChargeMaxSoc = maxSoc;
             long now = System.currentTimeMillis();
             Sample tail = liveChargePoints.get(liveChargePoints.size() - 1);
             boolean stale = (now - tail.ts > COMPLETE_REOPEN_GAP_MS || !tail.charging);
-            if (stale && liveChargeBurstStartIdx >= 0 && liveChargeBurstStartIdx < liveChargePoints.size()) {
-                trimBriefBurstLocked(liveChargeBurstStartIdx);
-                liveChargeBurstStartIdx = -1;
+            if (stale) {
+                boolean brief = isBriefChargeSession(liveChargePoints);
+                if (!brief) {
+                    List<Sample> slice = new ArrayList<>(liveChargePoints);
+                    SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true);
+                    writeArchiveLocked(meta, slice);
+                    if (liveChargeMaxSoc >= CYCLE_COMPLETE_SOC) {
+                        completedChargeTailTs = tail.ts;
+                    }
+                }
+                resetLiveChargeLocked();
                 saveLiveChargeLocked();
-            }
-            if (!liveChargePoints.isEmpty()) {
-                int maxSoc = -1;
-                for (Sample s : liveChargePoints) {
-                    if (s.soc >= 0 && s.soc > maxSoc) maxSoc = s.soc;
-                }
-                liveChargeMaxSoc = maxSoc;
-                tail = liveChargePoints.get(liveChargePoints.size() - 1);
-                if (maxSoc >= CYCLE_COMPLETE_SOC && (now - tail.ts > COMPLETE_REOPEN_GAP_MS || !tail.charging)) {
-                    completedChargeTailTs = tail.ts;
-                    autoArchiveLiveChargeIfQualifiedLocked();
-                    resetLiveChargeLocked();
-                    saveLiveChargeLocked();
-                }
             }
         }
 
@@ -970,7 +912,6 @@ public final class ChargeArchiveStore {
             liveChargeProtocol = o.optString("protocol", "");
             liveChargeProfile = o.optString("profile", "");
             liveChargeMaxSoc = o.optInt("maxChgSoc", -1);
-            liveChargeBurstStartIdx = o.optInt("burstStartIdx", -1);
         } catch (Exception ignored) {}
     }
 
@@ -981,7 +922,6 @@ public final class ChargeArchiveStore {
             o.put("protocol", liveChargeProtocol);
             o.put("profile", liveChargeProfile);
             o.put("maxChgSoc", liveChargeMaxSoc);
-            o.put("burstStartIdx", liveChargeBurstStartIdx);
             writeTextAtomic(liveChargeMetaFile, o.toString());
         } catch (Exception ignored) {}
     }
