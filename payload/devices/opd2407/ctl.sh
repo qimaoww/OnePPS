@@ -129,11 +129,9 @@ KSU_CTL="/data/adb/modules/opd2407_pps/ctl.sh"
 if [ -x "$KSU_CTL" ] && [ ! -f /data/adb/modules/opd2407_pps/disable ] && [ ! -f /data/adb/modules/opd2407_pps/remove ]; then
   exit 0
 fi
-CTL="/data/adb/onepps/onepps_ctl.sh"
+CTL="/data/adb/opd2407_pps/ctl.sh"
 if [ -f "$CTL" ]; then
   /system/bin/sh "$CTL" boot_run >/dev/null 2>&1 &
-elif [ -f /data/adb/opd2407_pps/ctl.sh ]; then
-  /system/bin/sh /data/adb/opd2407_pps/ctl.sh boot_run >/dev/null 2>&1 &
 fi
 exit 0
 EOF
