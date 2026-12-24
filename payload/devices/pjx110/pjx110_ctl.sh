@@ -41,7 +41,8 @@ ksu_module_active() {
 
 ksu_module_supports_turbo() {
   [ -f "$KSU_MOD_DIR/bin/zeroflash_control.sh" ] && \
-  grep -q '55:0:0:2' "$KSU_MOD_DIR/bin/zeroflash_control.sh" 2>/dev/null
+  grep -q '55:0:0:2' "$KSU_MOD_DIR/bin/zeroflash_control.sh" 2>/dev/null && \
+  grep -q 'ZF_APPLY_ERR="boost=' "$KSU_MOD_DIR/bin/zeroflash_control.sh" 2>/dev/null
 }
 
 read_node() {
@@ -269,6 +270,9 @@ cmd_status() {
     if [ -r "$KSU_MOD_DIR/module.prop" ]; then
       _mod_ver="$(sed -n 's/^version=//p' "$KSU_MOD_DIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')"
     fi
+    if ! ksu_module_supports_turbo; then
+      _mod_ver="${_mod_ver:-旧版} · 需升级"
+    fi
   fi
   kv cap_dtbo "$_cap_dtbo"
   kv run_mode "$_run_mode"
@@ -321,7 +325,7 @@ apply_state() {
   if ksu_module_active; then
     remove_service_hook
     if [ "$_boost" = "2" ] && ! ksu_module_supports_turbo; then
-      echo "当前 KSU 模块版本过旧（不支持极速），请升级模块至 v1.3.0-rc4+ 或卸载旧模块" >&2
+      echo "当前 KSU 模块版本过旧（rc1–rc5 不支持极速热切），请升级模块至 v1.3.0-rc6+ 并重启手机，或卸载旧模块" >&2
       return 1
     fi
     _out="$(/system/bin/sh "$KSU_MOD_DIR/bin/zeroflash_control.sh" set "$_target" "$_boot" "$_first" "$_boost" 2>&1)"
@@ -330,9 +334,16 @@ apply_state() {
     _msg="$(printf '%s\n' "$_out" | sed -n 's/^message=//p' | head -n 1)"
     if [ "$_rc" -ne 0 ] || [ "$_res" != "applied" ]; then
       if [ "$_boost" = "2" ] && [ "$_msg" = "无效的动态模式参数" ]; then
-        echo "当前 KSU 模块版本过旧（不支持极速），请升级模块至 v1.3.0-rc4+ 或卸载旧模块" >&2
+        echo "当前 KSU 模块版本过旧（rc1–rc5 不支持极速热切），请升级模块至 v1.3.0-rc6+ 并重启手机，或卸载旧模块" >&2
       else
-        echo "${_msg:-动态模式切换失败，请拔掉充电线后重试}" >&2
+        case "$_msg" in
+          *"boost=2:"*"Invalid argument"*)
+            echo "当前内核内存仍驻留旧版模块（不支持极速档），请重启手机后再切换" >&2
+            ;;
+          *)
+            echo "${_msg:-动态模式切换失败，请拔掉充电线后重试}" >&2
+            ;;
+        esac
       fi
       return 1
     fi
@@ -386,15 +397,21 @@ apply_state() {
       fi
     fi
     if [ -n "$_wfail" ]; then
-      _kerr="$(dmesg 2>/dev/null | grep 'PJX110_PPS_RUNTIME:' | grep -E 'failed|mismatch|unplug|missing|invalid|expected|partial|not found' | tail -n 1 | sed 's/.*PJX110_PPS_RUNTIME:[[:space:]]*//' | tr '\r\n' '  ' | cut -c 1-140)"
       _aerr="$(printf '%s' "$_wfail" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c 1-140)"
-      log_msg "HOTSWITCH ERR: kerr=${_kerr} aerr=${_aerr}"
-      case "$_kerr $_aerr" in
-        *"unplug"*|*"fast charge active"*|*"Resource busy"*|*"busy"*)
+      log_msg "HOTSWITCH ERR: aerr=${_aerr}"
+      case "$_aerr" in
+        *"Resource busy"*|*"busy"*)
           echo "当前正在快充，请先拔掉充电线再切换档位" >&2
           ;;
+        *"boost=2:"*"Invalid argument"*)
+          echo "当前内核内存仍驻留旧版模块（不支持极速档），请重启手机后再切换" >&2
+          ;;
+        *"Invalid argument"*)
+          echo "参数被内核拒绝（${_aerr}），请重启手机后重试" >&2
+          ;;
         *)
-          _detail="${_kerr:-$_aerr}"
+          _kerr="$(dmesg 2>/dev/null | grep 'PJX110_PPS_RUNTIME:' | grep -E 'failed|mismatch|unplug|missing|invalid|expected|partial|not found' | tail -n 1 | sed 's/.*PJX110_PPS_RUNTIME:[[:space:]]*//' | tr '\r\n' '  ' | cut -c 1-140)"
+          _detail="${_aerr:-$_kerr}"
           echo "档位切换失败（${_detail}），请拔线后重试" >&2
           ;;
       esac

@@ -200,7 +200,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private boolean updateChecking = false;
     private boolean startupUpdatePrompted = false;
     private UpdateChecker.CheckResult availableUpdate = null;
-    private String appVersionName = "1.2.1";
+    private String appVersionName = "1.2.2";
     private boolean userTouchedWatt = false;
     private boolean isResumed = false;
     private boolean firstResumeHandled = false;
@@ -1812,7 +1812,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 return pi.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "1.2.1";
+        return "1.2.2";
     }
 
     private void renderUpdateState() {
@@ -2420,6 +2420,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     }
 
     private static String formatProtocolLabel(Map<String, String> d, boolean charging) {
+        if (!charging && "0".equals(d.get("usb_online"))) return "未连接";
         int pps = parseIntOr(d.get("ppschg_ing"), 0);
         if (pps == 1 || pps == 2) return "PPS 快充";
         if (pps == 3 || pps == 4) return "UFCS 快充";
@@ -2680,8 +2681,11 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         channelDot.setBackground(dotBg);
 
         // 2. Deep Obsidian-Cobalt Precision Hero Meter
-        double rUsbV = parseDoubleOrNaN(d.get("usb_v"));
-        double rUsbI = parseDoubleOrNaN(d.get("usb_i"));
+        String usbOnRaw = d.get("usb_online");
+        boolean usbOnline = "1".equals(usbOnRaw);
+        boolean usbOffline = "0".equals(usbOnRaw);
+        double rUsbV = usbOffline ? Double.NaN : parseDoubleOrNaN(d.get("usb_v"));
+        double rUsbI = usbOffline ? Double.NaN : parseDoubleOrNaN(d.get("usb_i"));
         double usbV = !Double.isNaN(rUsbV) ? (rUsbV > 100000 ? rUsbV / 1e6 : rUsbV / 1e3) : Double.NaN;
         double usbA = !Double.isNaN(rUsbI) ? (Math.abs(rUsbI) > 20000 ? Math.abs(rUsbI) / 1e6 : Math.abs(rUsbI) / 1e3) : Double.NaN;
 
@@ -2708,9 +2712,18 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         String chgStatus = d.get("chg_status");
         boolean statusCharging = "Charging".equalsIgnoreCase(chgStatus);
         boolean statusFull = "Full".equalsIgnoreCase(chgStatus);
-        boolean charging = statusCharging || (!Double.isNaN(battMa) && battMa < -50) || (!Double.isNaN(usbV) && usbV > 4.0);
+        boolean statusNotCharging = "Not charging".equalsIgnoreCase(chgStatus);
+        boolean statusDischarging = "Discharging".equalsIgnoreCase(chgStatus) || statusNotCharging;
+        boolean charging;
+        if (statusCharging) {
+            charging = true;
+        } else if (statusDischarging || statusFull || usbOffline) {
+            charging = false;
+        } else {
+            charging = usbOnline || (!Double.isNaN(battMa) && battMa < -50) || (!Double.isNaN(usbV) && usbV > 4.0);
+        }
         String protoLabel = formatProtocolLabel(d, charging);
-        String stateWord = statusFull ? "已充满" : (charging ? "充电中" : "放电中");
+        String stateWord = statusFull ? "已充满" : (charging ? "充电中" : (statusNotCharging && usbOnline ? "暂停充电" : "放电中"));
         GradientDrawable stDot = new GradientDrawable();
         stDot.setShape(GradientDrawable.OVAL);
         stDot.setColor(charging ? pal.meterMint : Color.parseColor("#D5E0FF"));
@@ -2749,7 +2762,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         renderDualCellStatus(hasDualCell, c1, c2, battV);
         double signedCurrentA = Double.NaN;
         if (!Double.isNaN(battMa)) {
-            boolean isIn = statusCharging || battMa < 0;
+            boolean isIn = statusCharging ? true : (statusDischarging ? false : (charging || battMa < 0));
             String sign = isIn ? "+" : "-";
             signedCurrentA = (isIn ? 1.0 : -1.0) * (Math.abs(battMa) / 1000.0);
             meterCurrVal.setText(String.format(Locale.US, "%s%.3f A", sign, Math.abs(battMa) / 1000.0));

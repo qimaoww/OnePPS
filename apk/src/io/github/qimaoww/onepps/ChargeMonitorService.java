@@ -274,8 +274,11 @@ public class ChargeMonitorService extends Service {
 
     private boolean recordTelemetry(Map<String, String> d, boolean forceNotif) {
         boolean capDualCell = "1".equals(d.get("cap_dual_cell"));
-        double rUsbV = parseDoubleOrNaN(d.get("usb_v"));
-        double rUsbI = parseDoubleOrNaN(d.get("usb_i"));
+        String usbOnRaw = d.get("usb_online");
+        boolean usbOnline = "1".equals(usbOnRaw);
+        boolean usbOffline = "0".equals(usbOnRaw);
+        double rUsbV = usbOffline ? Double.NaN : parseDoubleOrNaN(d.get("usb_v"));
+        double rUsbI = usbOffline ? Double.NaN : parseDoubleOrNaN(d.get("usb_i"));
         double usbV = !Double.isNaN(rUsbV) ? (rUsbV > 100000 ? rUsbV / 1e6 : rUsbV / 1e3) : Double.NaN;
         double usbA = !Double.isNaN(rUsbI) ? (Math.abs(rUsbI) > 20000 ? Math.abs(rUsbI) / 1e6 : Math.abs(rUsbI) / 1e3) : Double.NaN;
 
@@ -295,7 +298,16 @@ public class ChargeMonitorService extends Service {
 
         String chgStatus = d.get("chg_status");
         boolean statusCharging = "Charging".equalsIgnoreCase(chgStatus);
-        boolean charging = statusCharging || (!Double.isNaN(battMa) && battMa < -50) || (!Double.isNaN(usbV) && usbV > 4.0);
+        boolean statusFull = "Full".equalsIgnoreCase(chgStatus);
+        boolean statusDischarging = "Discharging".equalsIgnoreCase(chgStatus) || "Not charging".equalsIgnoreCase(chgStatus);
+        boolean charging;
+        if (statusCharging) {
+            charging = true;
+        } else if (statusDischarging || statusFull || usbOffline) {
+            charging = false;
+        } else {
+            charging = usbOnline || (!Double.isNaN(battMa) && battMa < -50) || (!Double.isNaN(usbV) && usbV > 4.0);
+        }
 
         double pW = Double.NaN;
         if (!Double.isNaN(displayBattV) && !Double.isNaN(battMa)) {
@@ -305,7 +317,7 @@ public class ChargeMonitorService extends Service {
         }
         double signedCurA = Double.NaN;
         if (!Double.isNaN(battMa)) {
-            boolean isIn = statusCharging || battMa < 0;
+            boolean isIn = statusCharging ? true : (statusDischarging ? false : (charging || battMa < 0));
             signedCurA = (isIn ? 1.0 : -1.0) * (Math.abs(battMa) / 1000.0);
         }
         double t10 = parseDoubleOrNaN(d.get("temp_x10"));
