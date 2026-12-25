@@ -12,11 +12,14 @@ LOG_FILE="$STATE_DIR/onepps_runtime.log"
 SERVICE_DIR="/data/adb/service.d"
 SERVICE_HOOK="$SERVICE_DIR/onepps_boot.sh"
 BOOT_LOCK="/dev/.onepps_pjx110_boot.lock"
+ZF_DEFERRED="/dev/.onepps_boot_deferred"
+ZF_WATCH_LOCK="/dev/.onepps_boot_watch.lock"
 
 ZF_KO="$DEV_DIR/pjx110_pps_runtime.ko"
 ZF_PROFILES="$DEV_DIR/zeroflash_profiles.tsv"
-ZF_EXPECTED_KO_SHA="dccd5cd1b56189487df16b97085245de7e693c92d3b1e14e53e8660a2cdb4126"
+ZF_EXPECTED_KO_SHA="d1321cbd82c2fe7350e825c8533216f60d407450dc057210b54a78887ee12deb"
 ZF_EXPECTED_PROFILES_SHA="7b04bf659ffe910a3d0ce5861fef40c3a17e162902d84f53614acfa4c33823de"
+ZF_EXPECTED_KO_REV="4"
 
 ZF_MOD_PARAMS="/sys/module/pjx110_pps_runtime/parameters"
 ZF_DT_PPS="/sys/firmware/devicetree/base/soc/oplus,pps_charge"
@@ -34,6 +37,7 @@ log_msg() {
 }
 
 ksu_module_active() {
+  [ "${ONEPPS_FORCE_STANDALONE:-0}" != "1" ] && \
   [ -f "$KSU_MOD_DIR/bin/zeroflash_control.sh" ] && \
   [ ! -f "$KSU_MOD_DIR/disable" ] && \
   [ ! -f "$KSU_MOD_DIR/remove" ]
@@ -81,6 +85,38 @@ zf_module_loaded() {
 
 zf_dtbo_has_pps() {
   [ -d "$ZF_DT_PPS" ]
+}
+
+zf_fast_charge_active() {
+  _usb_on="$(read_node /sys/class/power_supply/usb/online)"
+  _ac_on="$(read_node /sys/class/power_supply/ac/online)"
+  if [ "$_usb_on" != "1" ] && [ "$_ac_on" != "1" ]; then
+    return 1
+  fi
+  _pps_ing="$(read_node /sys/class/oplus_chg/battery/ppschg_ing)"
+  case "$_pps_ing" in 1|2|3|4) return 0 ;; esac
+  _vooc_ing="$(read_node /sys/class/oplus_chg/battery/voocchg_ing)"
+  [ "$_vooc_ing" = "1" ] && return 0
+  _ufast="$(read_node /sys/class/oplus_chg/usb/fast_chg_type)"
+  case "$_ufast" in 1|2|3|4|5|6) return 0 ;; esac
+  _bfast="$(read_node /sys/class/oplus_chg/battery/fast_charge)"
+  [ "$_bfast" = "1" ] && return 0
+  _utype_raw="$(read_node /sys/class/power_supply/usb/usb_type)"
+  _utype="$(printf '%s\n' "$_utype_raw" | sed -n 's/.*\[\([^]]*\)\].*/\1/p')"
+  [ -z "$_utype" ] && _utype="$(read_node /sys/class/power_supply/usb/real_type)"
+  case "$_utype" in
+    PD|PD_DRP|PD_PPS|PPS|UFCS|VOOC|SUPERVOOC|SVOOC|QC*|HVDCP*) return 0 ;;
+  esac
+  return 1
+}
+
+zf_deferred_label() {
+  _dp="$1"; _db="${2:-0}"
+  case "$_db" in
+    2) printf '%sW · 极速' "$_dp" ;;
+    1) printf '%sW · 均衡' "$_dp" ;;
+    *) printf '%sW' "$_dp" ;;
+  esac
 }
 
 zf_config_read() {
@@ -314,6 +350,96 @@ cmd_status() {
   kv hardware_tested "$ZF_MATCH_TESTED"
   kv incompat_reason "$ZF_REASON"
 
+  _ko_src="none"
+  _ko_rev="0"
+  _ko_is_latest="1"
+  _ko_match="1"
+  _ko_need_reboot="0"
+  _ko_reboot_reason=""
+  _disk_rev="$ZF_EXPECTED_KO_REV"
+  if [ "$_run_mode" = "ksu_linked" ]; then
+    _ksu_disk_rev="$(sed -n 's/^ZF_EXPECTED_KO_REV="\([0-9]*\)"$/\1/p' "$KSU_MOD_DIR/bin/zeroflash_control.sh" 2>/dev/null | head -n 1 | tr -d '\r')"
+    case "$_ksu_disk_rev" in
+      ''|*[!0-9]*)
+        if ksu_module_supports_turbo; then _disk_rev="2"; else _disk_rev="1"; fi
+        ;;
+      *) _disk_rev="$_ksu_disk_rev" ;;
+    esac
+  fi
+
+  if [ "$ZF_LOADED" = "1" ]; then
+    _raw_src="$(read_node "$ZF_MOD_PARAMS/ko_source")"
+    case "$_raw_src" in
+      1) _ko_src="ksu" ;;
+      2) _ko_src="apk" ;;
+      *) _ko_src="legacy" ;;
+    esac
+    _raw_rev="$(read_node "$ZF_MOD_PARAMS/ko_rev")"
+    case "$_raw_rev" in
+      ''|*[!0-9]*)
+        if [ -r "$ZF_MOD_PARAMS/turbo_ready" ]; then _ko_rev="2"; else _ko_rev="1"; fi
+        ;;
+      *) _ko_rev="$_raw_rev" ;;
+    esac
+    if [ "$_ko_rev" -lt "$ZF_EXPECTED_KO_REV" ]; then
+      _ko_is_latest="0"
+    else
+      _ko_is_latest="1"
+    fi
+    _want_src="apk"
+    [ "$_run_mode" = "ksu_linked" ] && _want_src="ksu"
+    if [ "$_ko_src" = "$_want_src" ]; then
+      _ko_match="1"
+    else
+      _ko_match="0"
+    fi
+
+    if [ "$_ko_is_latest" != "1" ]; then
+      if [ "$_run_mode" = "ksu_linked" ] && [ "$_disk_rev" -lt "$ZF_EXPECTED_KO_REV" ] && [ "$_ko_rev" -ge "$_disk_rev" ]; then
+        _ko_need_reboot="0"
+        _ko_reboot_reason="当前 KSU 模块驱动非最新（r${_disk_rev}），请升级模块至 v1.3.0-rc9+ 并重启，或切至独立 Root"
+      else
+        _ko_need_reboot="1"
+        if [ "$_ko_rev" = "1" ]; then
+          _ko_reboot_reason="内存驻留旧版驱动 (r1，不支持极速)，请重启生效最新"
+        elif [ "$_run_mode" = "apk_standalone" ]; then
+          _ko_reboot_reason="内存驻留旧版驱动 (r${_ko_rev})，重启生效 APK 最新 (r${ZF_EXPECTED_KO_REV})"
+        else
+          _ko_reboot_reason="内存驻留旧版驱动 (r${_ko_rev})，重启生效最新 (r${ZF_EXPECTED_KO_REV})"
+        fi
+      fi
+    elif [ "$_ko_match" != "1" ]; then
+      _ko_need_reboot="1"
+      if [ "$_run_mode" = "apk_standalone" ] && [ "$_ko_src" = "ksu" ]; then
+        _ko_reboot_reason="内存仍运行 KSU 驱动，重启后切至 APK 内置"
+      elif [ "$_run_mode" = "ksu_linked" ] && [ "$_ko_src" = "apk" ]; then
+        _ko_reboot_reason="内存仍运行 APK 驱动，重启后切回 KSU 模块"
+      else
+        _ko_reboot_reason="内核驱动来源与通道不一致，请重启重新加载"
+      fi
+    fi
+  elif [ "$_run_mode" = "ksu_linked" ] && [ "$_disk_rev" -lt "$ZF_EXPECTED_KO_REV" ]; then
+    _ko_is_latest="0"
+    _ko_reboot_reason="KSU 模块驱动版本较旧（r${_disk_rev}），建议升级模块至 v1.3.0-rc9+ 或切至独立 Root"
+  fi
+
+  kv ko_loaded_source "$_ko_src"
+  kv ko_loaded_rev "$_ko_rev"
+  kv ko_expected_rev "$ZF_EXPECTED_KO_REV"
+  kv ko_is_latest "$_ko_is_latest"
+  kv ko_channel_match "$_ko_match"
+  kv ko_need_reboot "$_ko_need_reboot"
+  kv ko_reboot_reason "$_ko_reboot_reason"
+
+  _boot_def="0"
+  _boot_def_reason=""
+  if [ "$ZF_LOADED" = "0" ] && [ "$ZF_FUSED" = "0" ] && [ "$ZF_CFG_BOOT_APPLY" = "1" ] && [ "$ZF_CFG_PROFILE" != "0" ] && [ -f "$ZF_DEFERRED" ]; then
+    _boot_def="1"
+    _boot_def_reason="开机时正在快充，拔线后自动启用 $(zf_deferred_label "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST")"
+  fi
+  kv boot_deferred "$_boot_def"
+  kv boot_deferred_reason "$_boot_def_reason"
+
   ufcs_emit_pjx
 }
 
@@ -433,7 +559,7 @@ apply_state() {
     (umask 077; printf 'profile=%s\nboost=%s\n' "$_target" "$_boost" > "$ZF_PENDING") || return 1
     sync
     if ! _insmod_out="$(insmod "$ZF_KO" \
-        "activate=1" "profile=$_target" "pps_first=$_first" "boost=$_boost" \
+        "activate=1" "profile=$_target" "pps_first=$_first" "boost=$_boost" "ko_source=2" \
         "cpa_curr_off=$ZF_P_CPA_CURR" "cpa_dis_off=$ZF_P_CPA_DIS" \
         "cpa_def_off=$ZF_P_CPA_DEF" "cpa_rdy_off=$ZF_P_CPA_RDY" \
         "cpa_sup_off=$ZF_P_CPA_SUP" "cpa_xdef_off=$ZF_P_CPA_XDEF" \
@@ -464,7 +590,7 @@ apply_state() {
     fi
   fi
 
-  rm -f "$ZF_FUSE"
+  rm -f "$ZF_FUSE" "$ZF_DEFERRED"
   zf_config_write "$_target" "$_boot" "$_first" "$_boost" || { echo "保存配置失败" >&2; return 1; }
   if [ "$_boot" = "1" ]; then
     install_service_hook >/dev/null 2>&1 || true
@@ -556,7 +682,7 @@ cmd_clear_fuse() {
   if ksu_module_active; then
     /system/bin/sh "$KSU_MOD_DIR/bin/zeroflash_control.sh" clear_fuse >/dev/null 2>&1 || true
   fi
-  rm -f "$ZF_FUSE" "$ZF_PENDING" 2>/dev/null || true
+  rm -f "$ZF_FUSE" "$ZF_PENDING" "$ZF_DEFERRED" 2>/dev/null || true
   sync
   log_msg "FUSE CLEARED"
   echo "已清除开机熔断标记"
@@ -637,7 +763,7 @@ cmd_boot_run() {
     i=$((i + 1))
   done
   [ "$(getprop sys.boot_completed)" = "1" ] || exit 0
-  sleep 10
+  sleep 2
 
   # Apply saved UFCS disable if requested
   if [ -f "$UFCS_CONFIG" ] && [ ! -L "$UFCS_CONFIG" ]; then
@@ -656,24 +782,101 @@ cmd_boot_run() {
   zf_check_env
   [ "$ZF_COMPAT" = "1" ] && [ "$ZF_DTBO_ACTIVE" = "0" ] && [ "$ZF_LOADED" = "0" ] || exit 0
 
+  if zf_fast_charge_active; then
+    (umask 022; printf 'state=waiting_unplug\nprofile=%s\nboost=%s\nsource=apk\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_DEFERRED") 2>/dev/null || true
+    log_msg "BOOT DEFERRED: fast charge active, spawning boot_watch"
+    /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
+    exit 0
+  fi
+
   (umask 077; printf 'profile=%s\nboost=%s\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_PENDING") || exit 0
   sync
   log_msg "BOOT INSMOD: profile=${ZF_CFG_PROFILE} pps_first=${ZF_CFG_PPS_FIRST} boost=${ZF_CFG_BOOST}"
   if insmod "$ZF_KO" \
-      "activate=1" "profile=$ZF_CFG_PROFILE" "pps_first=$ZF_CFG_PPS_FIRST" "boost=$ZF_CFG_BOOST" \
+      "activate=1" "profile=$ZF_CFG_PROFILE" "pps_first=$ZF_CFG_PPS_FIRST" "boost=$ZF_CFG_BOOST" "ko_source=2" \
       "cpa_curr_off=$ZF_P_CPA_CURR" "cpa_dis_off=$ZF_P_CPA_DIS" \
       "cpa_def_off=$ZF_P_CPA_DEF" "cpa_rdy_off=$ZF_P_CPA_RDY" \
       "cpa_sup_off=$ZF_P_CPA_SUP" "cpa_xdef_off=$ZF_P_CPA_XDEF" \
       "cpa_prio_off=$ZF_P_CPA_PRIO" "cpa_stride=$ZF_P_CPA_STRIDE" \
       "cpa_lock_off=$ZF_P_CPA_LOCK" "vc_lock_off=$ZF_P_VC_LOCK" \
       "pps_ostrat_off=$ZF_P_PPS_OSTRAT" "pps_fo_off=$ZF_P_PPS_FO" >> "$LOG_FILE" 2>&1; then
-    sleep 15
-    rm -f "$ZF_PENDING"; sync
+    sleep 3
+    rm -f "$ZF_PENDING" "$ZF_DEFERRED"; sync
     log_msg "BOOT VERIFIED: sentinel cleared"
   else
     rm -f "$ZF_PENDING"; sync
-    log_msg "BOOT INSMOD FAILED"
+    if zf_fast_charge_active || dmesg 2>/dev/null | tail -n 30 | grep -q 'fast charge active'; then
+      (umask 022; printf 'state=waiting_unplug\nprofile=%s\nboost=%s\nsource=apk\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_DEFERRED") 2>/dev/null || true
+      log_msg "BOOT DEFERRED (race): fast charge active during insmod, spawning boot_watch"
+      /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
+    else
+      log_msg "BOOT INSMOD FAILED"
+    fi
   fi
+}
+
+cmd_boot_watch() {
+  if ! mkdir "$ZF_WATCH_LOCK" 2>/dev/null; then
+    _old_pid="$(cat "$ZF_WATCH_LOCK/pid" 2>/dev/null || true)"
+    if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
+      exit 0
+    fi
+    rm -rf "$ZF_WATCH_LOCK" 2>/dev/null || true
+    mkdir "$ZF_WATCH_LOCK" 2>/dev/null || exit 0
+  fi
+  printf '%s\n' "$$" > "$ZF_WATCH_LOCK/pid" 2>/dev/null || true
+  trap 'rm -rf "$ZF_WATCH_LOCK" 2>/dev/null || true' EXIT INT TERM HUP
+
+  _i=0
+  while [ "$_i" -lt 28800 ]; do
+    if ksu_module_active; then
+      exit 0
+    fi
+    if [ -e "$ZF_FUSE" ] || zf_module_loaded || zf_dtbo_has_pps; then
+      rm -f "$ZF_DEFERRED" 2>/dev/null || true
+      exit 0
+    fi
+    zf_config_read
+    if [ "$ZF_CFG_BOOT_APPLY" != "1" ] || [ "$ZF_CFG_PROFILE" = "0" ]; then
+      rm -f "$ZF_DEFERRED" 2>/dev/null || true
+      exit 0
+    fi
+    if ! zf_fast_charge_active; then
+      sleep 2
+      if ! zf_fast_charge_active && ! zf_module_loaded; then
+        zf_check_env
+        if [ "$ZF_COMPAT" != "1" ] || [ "$ZF_DTBO_ACTIVE" = "1" ]; then
+          rm -f "$ZF_DEFERRED" 2>/dev/null || true
+          exit 0
+        fi
+        (umask 077; printf 'profile=%s\nboost=%s\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_PENDING") || exit 0
+        sync
+        if insmod "$ZF_KO" \
+            "activate=1" "profile=$ZF_CFG_PROFILE" "pps_first=$ZF_CFG_PPS_FIRST" "boost=$ZF_CFG_BOOST" "ko_source=2" \
+            "cpa_curr_off=$ZF_P_CPA_CURR" "cpa_dis_off=$ZF_P_CPA_DIS" \
+            "cpa_def_off=$ZF_P_CPA_DEF" "cpa_rdy_off=$ZF_P_CPA_RDY" \
+            "cpa_sup_off=$ZF_P_CPA_SUP" "cpa_xdef_off=$ZF_P_CPA_XDEF" \
+            "cpa_prio_off=$ZF_P_CPA_PRIO" "cpa_stride=$ZF_P_CPA_STRIDE" \
+            "cpa_lock_off=$ZF_P_CPA_LOCK" "vc_lock_off=$ZF_P_VC_LOCK" \
+            "pps_ostrat_off=$ZF_P_PPS_OSTRAT" "pps_fo_off=$ZF_P_PPS_FO" >> "$LOG_FILE" 2>&1; then
+          sleep 3
+          rm -f "$ZF_PENDING" "$ZF_DEFERRED"; sync
+          log_msg "BOOT WATCH OK: auto-applied profile=${ZF_CFG_PROFILE} boost=${ZF_CFG_BOOST} after unplug"
+          exit 0
+        else
+          rm -f "$ZF_PENDING"; sync
+          if ! zf_fast_charge_active; then
+            rm -f "$ZF_DEFERRED" 2>/dev/null || true
+            log_msg "BOOT WATCH FAILED: non-charging insmod error"
+            exit 0
+          fi
+        fi
+      fi
+    fi
+    sleep 3
+    _i=$((_i + 1))
+  done
+  rm -f "$ZF_DEFERRED" 2>/dev/null || true
 }
 
 cmd_logs() {
@@ -752,6 +955,11 @@ cmd_reboot() {
   /system/bin/svc power reboot 2>/dev/null || /system/bin/reboot
 }
 
+if [ "${1:-status}" != "boot_run" ] && [ "${ONEPPS_FORCE_KSU:-0}" = "1" ] && ! ksu_module_active; then
+  echo "未检测到 PJX110-PPS-KSU 模块，请先启用或切至「独立 Root」" >&2
+  exit 14
+fi
+
 case "${1:-status}" in
   status)        cmd_status ;;
   apply)         cmd_apply "$2" ;;
@@ -762,6 +970,7 @@ case "${1:-status}" in
   clear_fuse)    cmd_clear_fuse ;;
   set_ufcs)      cmd_set_ufcs "$2" "$3" ;;
   boot_run)      cmd_boot_run ;;
+  boot_watch)    cmd_boot_watch ;;
   logs)          cmd_logs ;;
   dtbo_status)   cmd_dtbo_status ;;
   dtbo_mode)     cmd_dtbo_mode "$2" ;;

@@ -227,61 +227,9 @@ public class ChargeHistoryActivity extends Activity
             Map<String, String> d = RootShell.parseKv(res.stdout);
             if (d == null || d.isEmpty()) return;
 
-            boolean capDualCell = "1".equals(d.get("cap_dual_cell"));
-            double rUsbV = parseDoubleOrNaN(d.get("usb_v"));
-            double rUsbI = parseDoubleOrNaN(d.get("usb_i"));
-            double usbV = !Double.isNaN(rUsbV) ? (rUsbV > 100000 ? rUsbV / 1e6 : rUsbV / 1e3) : Double.NaN;
-            double usbA = !Double.isNaN(rUsbI) ? (Math.abs(rUsbI) > 20000 ? Math.abs(rUsbI) / 1e6 : Math.abs(rUsbI) / 1e3) : Double.NaN;
-
-            double rBattV = parseDoubleOrNaN(d.get("batt_v"));
-            double battV = !Double.isNaN(rBattV) ? (rBattV > 20000 ? rBattV / 1e6 : rBattV / 1e3) : Double.NaN;
-            double c1 = parseCellVolt(d.get("cell1_v"));
-            double c2 = parseCellVolt(d.get("cell2_v"));
-            double displayBattV = (capDualCell && !Double.isNaN(c1) && !Double.isNaN(c2)) ? (c1 + c2) : battV;
-
-            double rBattI = parseDoubleOrNaN(d.get("batt_i"));
-            String battIUnit = d.get("batt_i_unit");
-            double battMa;
-            if (Double.isNaN(rBattI)) battMa = Double.NaN;
-            else if ("mA".equalsIgnoreCase(battIUnit)) battMa = rBattI;
-            else if ("uA".equalsIgnoreCase(battIUnit)) battMa = rBattI / 1000.0;
-            else battMa = Math.abs(rBattI) > 50000 ? rBattI / 1000.0 : rBattI;
-
-            String chgStatus = d.get("chg_status");
-            boolean statusCharging = "Charging".equalsIgnoreCase(chgStatus);
-            boolean charging = statusCharging || (!Double.isNaN(battMa) && battMa < -50) || (!Double.isNaN(usbV) && usbV > 4.0);
-
-            double pW = Double.NaN;
-            if (!Double.isNaN(displayBattV) && !Double.isNaN(battMa)) {
-                pW = displayBattV * Math.abs(battMa) / 1000.0;
-            } else if (!Double.isNaN(usbV) && !Double.isNaN(usbA) && usbA > 0.05) {
-                pW = Math.abs(usbV * usbA);
-            }
-            double signedCurA = Double.NaN;
-            if (!Double.isNaN(battMa)) {
-                boolean isIn = statusCharging || battMa < 0;
-                signedCurA = (isIn ? 1.0 : -1.0) * (Math.abs(battMa) / 1000.0);
-            }
-            double t10 = parseDoubleOrNaN(d.get("temp_x10"));
-            double tempC = !Double.isNaN(t10) ? t10 / 10.0 : Double.NaN;
-            int soc = parseIntOr(d.get("soc"), -1);
-            double usbVSample = (!Double.isNaN(usbV) && usbV > 3.5) ? usbV : Double.NaN;
-            double usbPSample = (!Double.isNaN(usbVSample) && !Double.isNaN(usbA) && usbA > 0.01)
-                    ? (usbVSample * usbA) : Double.NaN;
-            double cellVSample = (!Double.isNaN(c1) && !Double.isNaN(c2))
-                    ? ((c1 + c2) * 0.5)
-                    : ((!Double.isNaN(displayBattV) && capDualCell && displayBattV > 5.5) ? (displayBattV * 0.5) : displayBattV);
-
-            String proto = MainActivity.formatProtocolLabelPublic(d, charging);
-            boolean loaded = "1".equals(d.get("loaded"));
-            int activeW = parseIntOr(d.get("active_w"), 0);
-            int activeBoost = parseIntOr(d.get("active_boost"), 0);
-            String profile = (loaded && activeW > 0)
-                    ? (activeW + "W" + (activeBoost == 2 ? " 极速" : (activeBoost == 1 ? " 均衡" : "")))
-                    : "";
-
-            store.recordSample(System.currentTimeMillis(), signedCurA, pW, displayBattV, usbVSample,
-                    tempC, soc, charging, proto, profile, usbPSample, cellVSample);
+            OplusProtocolHelper.Telemetry t = OplusProtocolHelper.parse(appCtx, d);
+            store.recordSample(System.currentTimeMillis(), t.signedCurrentA, t.powerW, t.displayBattV, t.usbVSample,
+                    t.tempC, t.soc, t.charging, t.protocolLabel, t.activeProfileTag, t.usbPSample, t.cellVSample);
         });
     }
 

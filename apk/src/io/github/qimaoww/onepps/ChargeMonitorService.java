@@ -50,6 +50,7 @@ public class ChargeMonitorService extends Service {
     private ExecutorService exec;
     private ChargeArchiveStore store;
     private PowerReceiver powerReceiver;
+    private BroadcastReceiver oplusBatteryReceiver;
     private volatile boolean lastCharging = false;
     private volatile boolean polling = false;
     private long lastNotifUpdateMs = 0L;
@@ -163,6 +164,9 @@ public class ChargeMonitorService extends Service {
         } else {
             registerReceiver(powerReceiver, f);
         }
+        oplusBatteryReceiver = OplusProtocolHelper.registerAdditionalReceiver(this, () -> {
+            if (running) triggerPollNow(false);
+        });
     }
 
     @Override
@@ -215,6 +219,8 @@ public class ChargeMonitorService extends Service {
             try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
             powerReceiver = null;
         }
+        OplusProtocolHelper.unregisterReceiverQuietly(this, oplusBatteryReceiver);
+        oplusBatteryReceiver = null;
         if (exec != null) exec.shutdownNow();
         notifyStateListeners(this);
         super.onDestroy();
@@ -273,88 +279,25 @@ public class ChargeMonitorService extends Service {
     }
 
     private boolean recordTelemetry(Map<String, String> d, boolean forceNotif) {
-        boolean capDualCell = "1".equals(d.get("cap_dual_cell"));
-        String usbOnRaw = d.get("usb_online");
-        boolean usbOnline = "1".equals(usbOnRaw);
-        boolean usbOffline = "0".equals(usbOnRaw);
-        double rUsbV = usbOffline ? Double.NaN : parseDoubleOrNaN(d.get("usb_v"));
-        double rUsbI = usbOffline ? Double.NaN : parseDoubleOrNaN(d.get("usb_i"));
-        double usbV = !Double.isNaN(rUsbV) ? (rUsbV > 100000 ? rUsbV / 1e6 : rUsbV / 1e3) : Double.NaN;
-        double usbA = !Double.isNaN(rUsbI) ? (Math.abs(rUsbI) > 20000 ? Math.abs(rUsbI) / 1e6 : Math.abs(rUsbI) / 1e3) : Double.NaN;
+        OplusProtocolHelper.Telemetry t = OplusProtocolHelper.parse(this, d);
 
-        double rBattV = parseDoubleOrNaN(d.get("batt_v"));
-        double battV = !Double.isNaN(rBattV) ? (rBattV > 20000 ? rBattV / 1e6 : rBattV / 1e3) : Double.NaN;
-        double c1 = parseCellVolt(d.get("cell1_v"));
-        double c2 = parseCellVolt(d.get("cell2_v"));
-        double displayBattV = (capDualCell && !Double.isNaN(c1) && !Double.isNaN(c2)) ? (c1 + c2) : battV;
-
-        double rBattI = parseDoubleOrNaN(d.get("batt_i"));
-        String battIUnit = d.get("batt_i_unit");
-        double battMa;
-        if (Double.isNaN(rBattI)) battMa = Double.NaN;
-        else if ("mA".equalsIgnoreCase(battIUnit)) battMa = rBattI;
-        else if ("uA".equalsIgnoreCase(battIUnit)) battMa = rBattI / 1000.0;
-        else battMa = Math.abs(rBattI) > 50000 ? rBattI / 1000.0 : rBattI;
-
-        String chgStatus = d.get("chg_status");
-        boolean statusCharging = "Charging".equalsIgnoreCase(chgStatus);
-        boolean statusFull = "Full".equalsIgnoreCase(chgStatus);
-        boolean statusDischarging = "Discharging".equalsIgnoreCase(chgStatus) || "Not charging".equalsIgnoreCase(chgStatus);
-        boolean charging;
-        if (statusCharging) {
-            charging = true;
-        } else if (statusDischarging || statusFull || usbOffline) {
-            charging = false;
-        } else {
-            charging = usbOnline || (!Double.isNaN(battMa) && battMa < -50) || (!Double.isNaN(usbV) && usbV > 4.0);
-        }
-
-        double pW = Double.NaN;
-        if (!Double.isNaN(displayBattV) && !Double.isNaN(battMa)) {
-            pW = displayBattV * Math.abs(battMa) / 1000.0;
-        } else if (!Double.isNaN(usbV) && !Double.isNaN(usbA) && usbA > 0.05) {
-            pW = Math.abs(usbV * usbA);
-        }
-        double signedCurA = Double.NaN;
-        if (!Double.isNaN(battMa)) {
-            boolean isIn = statusCharging ? true : (statusDischarging ? false : (charging || battMa < 0));
-            signedCurA = (isIn ? 1.0 : -1.0) * (Math.abs(battMa) / 1000.0);
-        }
-        double t10 = parseDoubleOrNaN(d.get("temp_x10"));
-        double tempC = !Double.isNaN(t10) ? t10 / 10.0 : Double.NaN;
-        int soc = parseIntOr(d.get("soc"), -1);
-        double usbVSample = (!Double.isNaN(usbV) && usbV > 3.5) ? usbV : Double.NaN;
-        double usbPSample = (!Double.isNaN(usbVSample) && !Double.isNaN(usbA) && usbA > 0.01)
-                ? (usbVSample * usbA) : Double.NaN;
-        double cellVSample = (!Double.isNaN(c1) && !Double.isNaN(c2))
-                ? ((c1 + c2) * 0.5)
-                : ((!Double.isNaN(displayBattV) && capDualCell && displayBattV > 5.5) ? (displayBattV * 0.5) : displayBattV);
-
-        String proto = MainActivity.formatProtocolLabelPublic(d, charging);
-        boolean loaded = "1".equals(d.get("loaded"));
-        int activeW = parseIntOr(d.get("active_w"), 0);
-        int activeBoost = parseIntOr(d.get("active_boost"), 0);
-        String profile = (loaded && activeW > 0)
-                ? (activeW + "W" + (activeBoost == 2 ? " 极速" : (activeBoost == 1 ? " 均衡" : "")))
-                : "";
-
-        store.recordSample(System.currentTimeMillis(), signedCurA, pW, displayBattV, usbVSample,
-                tempC, soc, charging, proto, profile, usbPSample, cellVSample);
+        store.recordSample(System.currentTimeMillis(), t.signedCurrentA, t.powerW, t.displayBattV, t.usbVSample,
+                t.tempC, t.soc, t.charging, t.protocolLabel, t.activeProfileTag, t.usbPSample, t.cellVSample);
 
         long now = System.currentTimeMillis();
-        if (forceNotif || now - lastNotifUpdateMs >= (charging ? 2500L : 10_000L)) {
+        if (forceNotif || now - lastNotifUpdateMs >= (t.charging ? 2500L : 10_000L)) {
             lastNotifUpdateMs = now;
-            updateNotification(charging, pW, signedCurA, displayBattV, c1, c2,
-                    usbVSample, usbPSample, tempC, soc, proto, profile);
+            updateNotification(t.charging, t.powerW, t.signedCurrentA, t.displayBattV, t.c1, t.c2,
+                    t.usbVSample, t.usbPSample, t.tempC, t.soc, t.protocolLabel, t.negotiatedWattage);
         }
-        return charging;
+        return t.charging;
     }
 
     private void updateNotification(boolean charging, double pW, double curA,
                                     double battV, double c1, double c2,
                                     double usbV, double usbP,
-                                    double tempC, int soc, String proto, String profile) {
-        String protoDisplay = shortenProto(proto);
+                                    double tempC, int soc, String proto, int negotiatedW) {
+        String protoDisplay = OplusProtocolHelper.shortenProtocol(proto);
         StringBuilder titleSb = new StringBuilder();
         if (charging) {
             titleSb.append(protoDisplay.isEmpty() ? "充电" : protoDisplay);
@@ -407,7 +350,10 @@ public class ChargeMonitorService extends Service {
 
         StringBuilder line2 = new StringBuilder();
         if (charging) {
-            line2.append("协议 ").append(protoDisplay.isEmpty() ? "标准" : protoDisplay);
+            line2.append("协议 ").append(protoDisplay.isEmpty() ? "普通" : protoDisplay);
+            if (negotiatedW > 0) {
+                line2.append(' ').append(negotiatedW).append('W');
+            }
             if (!Double.isNaN(usbV) && usbV > 3.5) {
                 line2.append(" · USB ").append(String.format(Locale.US, "%.2fV", usbV));
                 if (!Double.isNaN(usbP) && usbP > 0.1) {
@@ -440,18 +386,6 @@ public class ChargeMonitorService extends Service {
         if (nm != null) {
             nm.notify(NOTIF_ID, buildNotification(title, content, bigText, null));
         }
-    }
-
-    private static String shortenProto(String proto) {
-        if (proto == null || proto.isEmpty() || "未连接".equals(proto)) return "";
-        if ("PPS 快充".equals(proto)) return "PPS";
-        if ("PD 快充".equals(proto)) return "PD";
-        if ("UFCS 快充".equals(proto)) return "UFCS";
-        if ("QC 快充".equals(proto)) return "QC";
-        if ("DCP 充电".equals(proto)) return "DCP";
-        if ("USB 充电".equals(proto)) return "USB";
-        if ("标准充电".equals(proto)) return "标准";
-        return proto;
     }
 
     private void ensureNotificationChannel() {
@@ -501,23 +435,6 @@ public class ChargeMonitorService extends Service {
             b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
         return b.build();
-    }
-
-    private static double parseDoubleOrNaN(String s) {
-        if (s == null || s.isEmpty()) return Double.NaN;
-        try { return Double.parseDouble(s); } catch (NumberFormatException e) { return Double.NaN; }
-    }
-
-    private static int parseIntOr(String s, int def) {
-        if (s == null || s.isEmpty()) return def;
-        try { return Integer.parseInt(s.trim()); } catch (NumberFormatException e) { return def; }
-    }
-
-    private static double parseCellVolt(String raw) {
-        double v = parseDoubleOrNaN(raw);
-        if (Double.isNaN(v)) return Double.NaN;
-        double volts = v >= 1e6 ? v / 1e6 : (v >= 1000 ? v / 1e3 : v);
-        return (volts >= 2.0 && volts <= 5.0) ? volts : Double.NaN;
     }
 
     private static final class PowerReceiver extends BroadcastReceiver {

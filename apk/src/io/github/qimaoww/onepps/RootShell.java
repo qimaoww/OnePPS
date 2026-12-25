@@ -1,6 +1,7 @@
 package io.github.qimaoww.onepps;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.AssetManager;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
@@ -22,9 +23,18 @@ import java.util.concurrent.TimeUnit;
 
 public final class RootShell {
     public static final String WORK_DIR = "/data/adb/onepps";
-    public static final String PAYLOAD_STAMP = "122";
+    public static final String PAYLOAD_STAMP = "123_r4";
     public static final String DAEMON_SOCKET = "onepps_ctl";
     public static final int ERR_ROOT_DENIED = -13;
+    public static final int ERR_CHANNEL_UNAVAILABLE = -14;
+
+    public static final String CHANNEL_AUTO = "auto";
+    public static final String CHANNEL_KSU = "ksu";
+    public static final String CHANNEL_ROOT = "root";
+
+    private static final String PREF_CHANNEL = "onepps_channel_cfg";
+    private static final String KEY_CHANNEL_MODE = "channel_mode";
+    private static volatile String cachedChannelMode = null;
 
     private static final Set<String> ALLOWED_ACTIONS = new HashSet<>(Arrays.asList(
             "status", "apply", "disable", "set_boost", "set_pps_first",
@@ -53,6 +63,43 @@ public final class RootShell {
     }
 
     private RootShell() {}
+
+    public static String normalizeChannelMode(String mode) {
+        if (CHANNEL_KSU.equals(mode)) return CHANNEL_KSU;
+        if (CHANNEL_ROOT.equals(mode)) return CHANNEL_ROOT;
+        return CHANNEL_AUTO;
+    }
+
+    public static String getChannelMode(Context ctx) {
+        String cached = cachedChannelMode;
+        if (cached != null) return cached;
+        if (ctx == null) return CHANNEL_AUTO;
+        SharedPreferences sp = ctx.getApplicationContext()
+                .getSharedPreferences(PREF_CHANNEL, Context.MODE_PRIVATE);
+        String resolved = normalizeChannelMode(sp.getString(KEY_CHANNEL_MODE, CHANNEL_AUTO));
+        cachedChannelMode = resolved;
+        return resolved;
+    }
+
+    public static String setChannelMode(Context ctx, String mode) {
+        String resolved = normalizeChannelMode(mode);
+        cachedChannelMode = resolved;
+        if (ctx != null) {
+            ctx.getApplicationContext()
+                    .getSharedPreferences(PREF_CHANNEL, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_CHANNEL_MODE, resolved)
+                    .apply();
+        }
+        return resolved;
+    }
+
+    public static String channelModeLabel(String mode) {
+        String m = normalizeChannelMode(mode);
+        if (CHANNEL_KSU.equals(m)) return "KSU 联动";
+        if (CHANNEL_ROOT.equals(m)) return "独立 Root";
+        return "自动选择";
+    }
 
     public static boolean isDaemonReachable() {
         try (LocalSocket sock = new LocalSocket()) {
@@ -319,28 +366,48 @@ public final class RootShell {
             timeout = 10000;
         }
 
-        // 1. Primary path: Rootless KSU daemon socket (@onepps_ctl) if present
+        String channelMode = getChannelMode(ctx);
+        boolean forceRoot = CHANNEL_ROOT.equals(channelMode);
+        boolean forceKsu = CHANNEL_KSU.equals(channelMode);
+
+        // 1. Primary path: Rootless KSU daemon socket (@onepps_ctl) unless forced to standalone Root
         boolean oldDaemonReject = false;
-        Result daemonRes = callDaemon(action, c1, c2, (int) timeout);
-        if (daemonRes != null) {
-            if (daemonRes.code == 22 && "INVALID_CMD".equals(daemonRes.stderr.trim())
-                    && (action.startsWith("dtbo_") || "reboot".equals(action))) {
-                oldDaemonReject = true;
-            } else {
-                return daemonRes;
+        if (!forceRoot) {
+            Result daemonRes = callDaemon(action, c1, c2, (int) timeout);
+            if (daemonRes != null) {
+                if (daemonRes.code == 22 && "INVALID_CMD".equals(daemonRes.stderr.trim())
+                        && (action.startsWith("dtbo_") || "reboot".equals(action))) {
+                    oldDaemonReject = true;
+                } else {
+                    return daemonRes;
+                }
             }
         }
 
-        // 2. Universal Root path (auto-links KSU module if installed, or runs standalone payload)
+        // 2. Universal Root path (auto-links KSU module, forces KSU, or forces standalone payload)
         Result init = ensureReady(ctx, false);
         if (init.code != 0) {
             if (oldDaemonReject) {
                 return new Result(22, "", "当前 KSU 模块不支持 KSU 联动控制 DTBO，请升级模块或授予 Root 权限");
             }
+            if (init.code == ERR_ROOT_DENIED) {
+                if (forceRoot) {
+                    return new Result(ERR_ROOT_DENIED, "", "当前已锁定「独立 Root」，请授予 Root 权限或切换通道");
+                }
+                if (forceKsu) {
+                    return new Result(ERR_CHANNEL_UNAVAILABLE, "", "未检测到已启用的 KSU 模块联动通道，请先启用模块或切换为「独立 Root」");
+                }
+            }
             return init;
         }
 
-        StringBuilder cmd = new StringBuilder("/system/bin/sh '").append(WORK_DIR).append("/onepps_ctl.sh' ").append(action);
+        StringBuilder cmd = new StringBuilder();
+        if (forceRoot) {
+            cmd.append("export ONEPPS_FORCE_STANDALONE=1; ");
+        } else if (forceKsu) {
+            cmd.append("export ONEPPS_FORCE_KSU=1; ");
+        }
+        cmd.append("/system/bin/sh '").append(WORK_DIR).append("/onepps_ctl.sh' ").append(action);
         if (!c1.isEmpty()) cmd.append(' ').append(c1);
         if (!c2.isEmpty()) cmd.append(' ').append(c2);
 
@@ -351,6 +418,12 @@ public final class RootShell {
             if (reinit.code == 0) {
                 res = execSu(cmd.toString(), timeout);
             }
+        }
+        if (forceKsu && res.code == 14) {
+            String msg = res.stderr.trim().isEmpty()
+                    ? "未检测到已启用的 KSU 模块，请先启用模块或切换为「独立 Root」"
+                    : res.stderr.trim();
+            return new Result(ERR_CHANNEL_UNAVAILABLE, res.stdout, msg);
         }
         return res;
     }

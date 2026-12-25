@@ -16,14 +16,20 @@ public class BootReceiver extends BroadcastReceiver {
         }
         new Thread(() -> {
             try {
-                // If rootless OnePPS KSU daemon is running, module service.sh owns boot
-                if (RootShell.isDaemonReachable()) {
+                String mode = RootShell.getChannelMode(context);
+                if (RootShell.CHANNEL_KSU.equals(mode)) {
+                    // KSU module owns boot when locked to KSU linkage
                     return;
                 }
-                // Run universal standalone boot_run (internally skips if device's KSU module is active)
+                // In Auto mode, if rootless OnePPS KSU daemon is running, module service.sh owns boot
+                if (!RootShell.CHANNEL_ROOT.equals(mode) && RootShell.isDaemonReachable()) {
+                    return;
+                }
+                String env = RootShell.CHANNEL_ROOT.equals(mode) ? "export ONEPPS_FORCE_STANDALONE=1; " : "";
+                // Run universal standalone boot_run (safe no-op if already loaded in kernel)
                 String cmd =
                         "if [ -f '" + RootShell.WORK_DIR + "/onepps_ctl.sh' ]; then " +
-                        "  /system/bin/sh '" + RootShell.WORK_DIR + "/onepps_ctl.sh' boot_run >/dev/null 2>&1 & " +
+                        "  " + env + "/system/bin/sh '" + RootShell.WORK_DIR + "/onepps_ctl.sh' boot_run >/dev/null 2>&1 & " +
                         "fi";
                 RootShell.execSu(cmd, 8000);
             } finally {

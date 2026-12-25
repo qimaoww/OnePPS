@@ -1,7 +1,9 @@
 package io.github.qimaoww.onepps;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -70,6 +72,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
     // State containers (disconnected vs connected)
     private LinearLayout disconnectedCard;
+    private TextView disconnectedTitle;
+    private TextView disconnectedMsg;
     private View connectedWrap;
 
     // Hero Cobalt Precision Power Instrument (WebUI-aligned)
@@ -109,6 +113,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
     // Tab A: Dynamic Mode Pane
     private LinearLayout dynamicPane;
+    private LinearLayout koRebootBanner;
+    private TextView koRebootText;
+    private TextView koRebootBtn;
     private TextView ctlNotice;
     private TextView ctlActionBtn;
     private LinearLayout ctlBody;
@@ -177,6 +184,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private LinearLayout detailsBody;
     private ToggleRow keepAliveRow;
     private KvRow kvAppVersion;
+    private KvRow kvChannel;
     private KvRow kvDeviceKernel;
     private KvRow kvModule;
     private KvRow kvDtboFamily;
@@ -200,7 +208,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private boolean updateChecking = false;
     private boolean startupUpdatePrompted = false;
     private UpdateChecker.CheckResult availableUpdate = null;
-    private String appVersionName = "1.2.2";
+    private String appVersionName = "1.2.3";
+    private BroadcastReceiver oplusBatteryReceiver = null;
     private boolean userTouchedWatt = false;
     private boolean isResumed = false;
     private boolean firstResumeHandled = false;
@@ -224,6 +233,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private DtboState lastDtboState = null;
     private boolean lastViaDaemon = false;
     private boolean lastDisconnected = false;
+    private String lastDisconnectedMsg = "";
     private String lastLogs = "";
 
     private final Runnable pollTask = () -> {
@@ -253,6 +263,13 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         super.onResume();
         isResumed = true;
         ChargeMonitorService.addStateListener(this);
+        if (oplusBatteryReceiver == null) {
+            oplusBatteryReceiver = OplusProtocolHelper.registerAdditionalReceiver(this, () -> {
+                if (isResumed && !isFinishing() && !isDestroyed() && lastStatus != null && !busy && !dtboBusy) {
+                    renderStatus(lastStatus, lastViaDaemon);
+                }
+            });
+        }
         if (keepAliveRow != null) keepAliveRow.toggle.setChecked(ChargeMonitorService.isEnabled(this));
         if (firstResumeHandled) {
             if (telemetryScope != null) telemetryScope.refreshFromStore();
@@ -267,6 +284,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     protected void onPause() {
         super.onPause();
         isResumed = false;
+        OplusProtocolHelper.unregisterReceiverQuietly(this, oplusBatteryReceiver);
+        oplusBatteryReceiver = null;
         ChargeMonitorService.removeStateListener(this);
         mainHandler.removeCallbacks(pollTask);
     }
@@ -289,7 +308,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
         rebuildUi();
         if (lastDisconnected) {
-            renderDisconnected(true);
+            renderDisconnected(true, lastDisconnectedMsg);
         } else if (lastStatus != null) {
             renderStatus(lastStatus, lastViaDaemon);
         }
@@ -590,6 +609,121 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 .show();
     }
 
+    private void showChannelDialog() {
+        if (busy || dtboBusy) {
+            showFloatingToast("warn", "请等待当前操作完成");
+            return;
+        }
+        final String curMode = RootShell.getChannelMode(this);
+        final Dialog[] holder = new Dialog[1];
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        final String[][] items = new String[][]{
+                {RootShell.CHANNEL_AUTO, "自动选择", "优先 KSU 联动，否则独立 Root"},
+                {RootShell.CHANNEL_KSU, "KSU 联动", "由 KSU 模块接管，支持 DTBO"},
+                {RootShell.CHANNEL_ROOT, "独立 Root", "绕过模块，使用内置驱动与 su"}
+        };
+
+        for (int i = 0; i < items.length; i++) {
+            final String mode = items[i][0];
+            final String title = items[i][1];
+            final String sub = items[i][2];
+            final boolean active = mode.equals(curMode);
+
+            LinearLayout opt = new LinearLayout(this);
+            opt.setOrientation(LinearLayout.HORIZONTAL);
+            opt.setGravity(Gravity.CENTER_VERTICAL);
+            opt.setPadding(dp(14), dp(12), dp(14), dp(12));
+            opt.setBackground(active
+                    ? roundedStrokeBox(pal.tint, pal.blue, 14, 1.5f)
+                    : roundedBox(pal.inset, 14));
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+
+            TextView tvTitle = new TextView(this);
+            tvTitle.setText(title);
+            tvTitle.setTextColor(active ? pal.accent : pal.ink);
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+            tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            texts.addView(tvTitle);
+
+            TextView tvSub = new TextView(this);
+            tvSub.setText(sub);
+            tvSub.setTextColor(pal.muted);
+            tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tvSub.setSingleLine(true);
+            tvSub.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            subLp.topMargin = dp(3);
+            texts.addView(tvSub, subLp);
+
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (active) tLp.rightMargin = dp(10);
+            opt.addView(texts, tLp);
+
+            if (active) {
+                TextView pill = new TextView(this);
+                pill.setText("当前");
+                pill.setTextColor(Color.WHITE);
+                pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                pill.setTypeface(Typeface.DEFAULT_BOLD);
+                pill.setGravity(Gravity.CENTER);
+                pill.setPadding(dp(10), dp(4), dp(10), dp(4));
+                pill.setBackground(roundedBox(pal.blue, 11));
+                opt.addView(pill, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+
+            opt.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                onChannelSelected(mode);
+            });
+
+            LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i < items.length - 1) oLp.bottomMargin = dp(10);
+            list.addView(opt, oLp);
+        }
+
+        holder[0] = OnePpsDialog.of(this, pal)
+                .title("运行通道")
+                .customView(list)
+                .negative("取消", null)
+                .show();
+    }
+
+    private void onChannelSelected(String nextMode) {
+        String prevMode = RootShell.getChannelMode(this);
+        String resolved = RootShell.setChannelMode(getApplicationContext(), nextMode);
+        if (resolved.equals(prevMode) && !lastDisconnected) {
+            return;
+        }
+        stateSeq.incrementAndGet();
+        userTouchedWatt = false;
+        activeTabDtbo = false;
+        userSelectedTab = false;
+        currentCapDtbo = false;
+        currentDtboActive = false;
+        lastDtbo = null;
+        lastDtboState = null;
+        dtboReadError = "";
+        dtboPhase = "";
+        dtboNeedsReboot = false;
+        dtboPendingTargetLabel = "";
+        lastStatus = null;
+        lastLogs = "";
+        showFloatingToast("ok", "已切换为" + RootShell.channelModeLabel(resolved));
+        fetchStatus(false);
+        if (logsVisible) {
+            fetchLogs();
+        }
+    }
+
     private View buildIntegratedTopBar(boolean connectedMode) {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -637,13 +771,19 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         brandLp.rightMargin = dp(8);
         bar.addView(brand, brandLp);
 
-        // Machined frosted dark glass capsule with crisp luminous 1dp rim: [ ● 通道 | ↻ ]
+        // Machined frosted dark glass capsule with crisp luminous 1dp rim: [ ● 通道 ▾ | ↻ ]
         LinearLayout cap = new LinearLayout(this);
         cap.setOrientation(LinearLayout.HORIZONTAL);
         cap.setGravity(Gravity.CENTER_VERTICAL);
-        cap.setPadding(dp(10), 0, dp(4), 0);
+        cap.setPadding(0, 0, dp(3), 0);
         cap.setBackground(roundedStrokeBox(
                 Color.parseColor("#5C08122C"), Color.parseColor("#4D8CD2FF"), 14, 1));
+
+        LinearLayout chanBtn = new LinearLayout(this);
+        chanBtn.setOrientation(LinearLayout.HORIZONTAL);
+        chanBtn.setGravity(Gravity.CENTER_VERTICAL);
+        chanBtn.setPadding(dp(9), 0, dp(6), 0);
+        chanBtn.setOnClickListener(v -> showChannelDialog());
 
         View dot = new View(this);
         GradientDrawable dotBg = new GradientDrawable();
@@ -651,8 +791,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         dotBg.setColor(connectedMode ? Color.parseColor("#5CF2C8") : Color.parseColor("#FF8D85"));
         dot.setBackground(dotBg);
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
-        dotLp.rightMargin = dp(6);
-        cap.addView(dot, dotLp);
+        dotLp.rightMargin = dp(5);
+        chanBtn.addView(dot, dotLp);
 
         TextView tag = new TextView(this);
         tag.setText(connectedMode ? "读取中" : "未连接");
@@ -660,13 +800,20 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tag.setTypeface(Typeface.DEFAULT_BOLD);
         tag.setSingleLine(true);
-        cap.addView(tag);
+        chanBtn.addView(tag);
+
+        ChevronIconView caret = new ChevronIconView(this, Color.parseColor("#CFE6FF"), 1.3f);
+        LinearLayout.LayoutParams caretLp = new LinearLayout.LayoutParams(dp(9), dp(9));
+        caretLp.leftMargin = dp(3);
+        chanBtn.addView(caret, caretLp);
+
+        cap.addView(chanBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         View vDiv = new View(this);
         vDiv.setBackgroundColor(Color.parseColor("#4796D2FF"));
         LinearLayout.LayoutParams vDivLp = new LinearLayout.LayoutParams(Math.max(1, dp(1)), dp(11));
-        vDivLp.leftMargin = dp(8);
-        vDivLp.rightMargin = dp(2);
+        vDivLp.rightMargin = dp(1);
         cap.addView(vDiv, vDivLp);
 
         RefreshIconView ref = new RefreshIconView(this, Color.parseColor("#E4F2FF"));
@@ -680,7 +827,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             if (logsVisible) fetchLogs();
         };
         ref.setOnClickListener(refreshClick);
-        cap.setOnClickListener(refreshClick);
         cap.addView(ref, new LinearLayout.LayoutParams(dp(26), dp(26)));
 
         if (connectedMode) {
@@ -715,35 +861,55 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         divLp.bottomMargin = dp(14);
         card.addView(div, divLp);
 
-        TextView title = new TextView(this);
-        title.setText("未连接模块或 Root");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(title);
+        disconnectedTitle = new TextView(this);
+        disconnectedTitle.setText("未连接模块或 Root");
+        disconnectedTitle.setTextColor(Color.WHITE);
+        disconnectedTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        disconnectedTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(disconnectedTitle);
 
-        TextView msg = new TextView(this);
-        msg.setText("刷入 KSU 模块即可启用 KSU 联动，或授予 Root 权限后重试。");
-        msg.setTextColor(Color.parseColor("#C7D2E4FF"));
-        msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        msg.setLineSpacing(dp(4), 1.0f);
+        disconnectedMsg = new TextView(this);
+        disconnectedMsg.setText("刷入 KSU 模块即可启用 KSU 联动，或授予 Root 权限后重试。");
+        disconnectedMsg.setTextColor(Color.parseColor("#C7D2E4FF"));
+        disconnectedMsg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        disconnectedMsg.setLineSpacing(dp(4), 1.0f);
         LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         mLp.topMargin = dp(8);
-        card.addView(msg, mLp);
+        card.addView(disconnectedMsg, mLp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dp(16);
+
+        TextView switchBtn = new TextView(this);
+        switchBtn.setText("切换运行通道");
+        switchBtn.setTextColor(Color.parseColor("#E6F1FF"));
+        switchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        switchBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        switchBtn.setGravity(Gravity.CENTER);
+        switchBtn.setBackground(roundedStrokeBox(
+                Color.parseColor("#243558"), Color.parseColor("#478CD2FF"), 12, 1));
+        switchBtn.setOnClickListener(v -> showChannelDialog());
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        swLp.rightMargin = dp(5);
+        btnRow.addView(switchBtn, swLp);
 
         TextView retry = new TextView(this);
         retry.setText("重新检测");
         retry.setTextColor(Color.WHITE);
-        retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         retry.setTypeface(Typeface.DEFAULT_BOLD);
         retry.setGravity(Gravity.CENTER);
         retry.setBackground(roundedBox(pal.blue, 12));
         retry.setOnClickListener(v -> fetchStatus(false));
-        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        rLp.topMargin = dp(16);
-        card.addView(retry, rLp);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        rLp.leftMargin = dp(5);
+        btnRow.addView(retry, rLp);
+
+        card.addView(btnRow, rowLp);
 
         return card;
     }
@@ -1110,6 +1276,40 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         dynamicPane.setOrientation(LinearLayout.VERTICAL);
         controlCard.addView(dynamicPane, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Compact single-layer .ko version/origin reboot banner (STRICTLY GONE when latest & matching)
+        koRebootBanner = new LinearLayout(this);
+        koRebootBanner.setOrientation(LinearLayout.HORIZONTAL);
+        koRebootBanner.setGravity(Gravity.CENTER_VERTICAL);
+        koRebootBanner.setPadding(dp(12), dp(10), dp(12), dp(10));
+        koRebootBanner.setBackground(roundedStrokeBox(pal.boostBg, pal.boostStroke, 14, 1));
+        koRebootBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams krbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        krbLp.topMargin = dp(12);
+        dynamicPane.addView(koRebootBanner, krbLp);
+
+        koRebootText = new TextView(this);
+        koRebootText.setText("内核驱动非最新，请重启手机生效");
+        koRebootText.setTextColor(pal.boostInk);
+        koRebootText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        koRebootText.setTypeface(Typeface.DEFAULT_BOLD);
+        koRebootText.setLineSpacing(dp(2.5f), 1.0f);
+        LinearLayout.LayoutParams krtLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        krtLp.rightMargin = dp(10);
+        koRebootBanner.addView(koRebootText, krtLp);
+
+        koRebootBtn = new TextView(this);
+        koRebootBtn.setText("立即重启");
+        koRebootBtn.setTextColor(Color.WHITE);
+        koRebootBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        koRebootBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        koRebootBtn.setGravity(Gravity.CENTER);
+        koRebootBtn.setPadding(dp(11), 0, dp(11), 0);
+        koRebootBtn.setBackground(roundedBox(pal.boostSwitch, 9));
+        koRebootBanner.addView(koRebootBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
 
         ctlNotice = new TextView(this);
         ctlNotice.setTextColor(pal.muted);
@@ -1708,8 +1908,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 checkForUpdates(true);
             }
         });
+        kvChannel = addKvRow(detailsBody, "运行通道");
+        kvChannel.row.setOnClickListener(v -> showChannelDialog());
         kvDeviceKernel = addKvRow(detailsBody, "设备 / 固件");
-        kvModule = addKvRow(detailsBody, "内核模块");
+        kvModule = addKvRow(detailsBody, "内核驱动");
         kvDtboFamily = addKvRow(detailsBody, "DTBO 固件 / 槽位");
         kvDtboMode = addKvRow(detailsBody, "DTBO 管理模式");
         kvDtboSha = addKvRow(detailsBody, "DTBO SHA256");
@@ -1812,7 +2014,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 return pi.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "1.2.2";
+        return "1.2.3";
     }
 
     private void renderUpdateState() {
@@ -2149,6 +2351,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         if (ufcsBootRow != null) ufcsBootRow.setEnabled(!locked);
         if (autoBootRow != null) autoBootRow.setEnabled(!locked);
         if (ctlActionBtn != null) { ctlActionBtn.setEnabled(!locked); ctlActionBtn.setAlpha(alpha); }
+        if (koRebootBtn != null) { koRebootBtn.setEnabled(!locked); koRebootBtn.setAlpha(alpha); }
         if (currentCapDtbo && activeTabDtbo) {
             renderDtboPane();
         }
@@ -2251,6 +2454,23 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         OnePpsDialog.of(this, pal)
                 .title("立即重启")
                 .message("重启后新写入的 DTBO 将立即生效。")
+                .negative("稍后", null)
+                .positive("立即重启", OnePpsDialog.TONE_DANGER, () -> {
+                    showFloatingToast("warn", "正在重启…");
+                    final Context appCtx = getApplicationContext();
+                    executor.execute(() -> RootShell.callCtl(appCtx, "reboot", ""));
+                })
+                .show();
+    }
+
+    private void confirmKoReboot(String reason) {
+        if (busy || dtboBusy) return;
+        String msg = !isEmpty(reason)
+                ? (reason + "。\n重启后将自动清理内存旧驱动并按当前运行通道加载最新驱动。")
+                : "重启后将清理内核内存驻留驱动并生效最新驱动。";
+        OnePpsDialog.of(this, pal)
+                .title("重启以生效驱动")
+                .message(msg)
                 .negative("稍后", null)
                 .positive("立即重启", OnePpsDialog.TONE_DANGER, () -> {
                     showFloatingToast("warn", "正在重启…");
@@ -2416,45 +2636,41 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     }
 
     static String formatProtocolLabelPublic(Map<String, String> d, boolean charging) {
-        return formatProtocolLabel(d, charging);
-    }
-
-    private static String formatProtocolLabel(Map<String, String> d, boolean charging) {
-        if (!charging && "0".equals(d.get("usb_online"))) return "未连接";
-        int pps = parseIntOr(d.get("ppschg_ing"), 0);
-        if (pps == 1 || pps == 2) return "PPS 快充";
-        if (pps == 3 || pps == 4) return "UFCS 快充";
-        int vooc = parseIntOr(d.get("vooc_active"), 0);
-        int fast = parseIntOr(d.get("fast_charge"), 0);
-        if (vooc == 1) return fast == 2 ? "SUPERVOOC" : "VOOC";
-        if (fast == 2) return "SUPERVOOC";
-        if (fast == 1) return "VOOC";
-        if (fast == 3) return "PD 快充";
-        if (fast == 4) return "QC 快充";
-        String raw = d.get("usb_proto");
-        if (raw == null || raw.isEmpty() || "Unknown".equalsIgnoreCase(raw)) {
-            return charging ? "标准充电" : "未连接";
-        }
-        String u = raw.toUpperCase(Locale.US);
-        if ("PD_PPS".equals(u) || "PPS".equals(u)) return "PPS 快充";
-        if ("UFCS".equals(u)) return "UFCS 快充";
-        if (u.contains("SUPERVOOC") || "SVOOC".equals(u)) return "SUPERVOOC";
-        if ("VOOC".equals(u)) return "VOOC";
-        if ("PD".equals(u) || "PD_DRP".equals(u) || "USB_PD".equals(u)) return "PD 快充";
-        if (u.startsWith("QC") || u.startsWith("HVDCP")) return "QC 快充";
-        if ("DCP".equals(u)) return "DCP 充电";
-        if ("SDP".equals(u) || "CDP".equals(u)) return "USB 充电";
-        return raw;
+        boolean plugged = charging || "1".equals(d.get("usb_online")) || "1".equals(d.get("wireless_online"));
+        boolean wireless = "1".equals(d.get("wireless_online"));
+        int fast = parseIntOr(d.get("usb_fast_chg_type"), 0);
+        if (fast <= 0) fast = parseIntOr(d.get("fast_charge"), 0);
+        return OplusProtocolHelper.resolveProtocol(
+                Build.VERSION.SDK_INT, charging, plugged, wireless,
+                -1, fast, parseIntOr(d.get("ppschg_ing"), 0),
+                parseIntOr(d.get("vooc_active"), 0), d.get("usb_proto"));
     }
 
     // ---- Rendering ----
 
-    private void renderDisconnected(boolean silent) {
+    private void renderDisconnected(boolean silent, String customMsg) {
         lastDisconnected = true;
+        lastDisconnectedMsg = customMsg == null ? "" : customMsg.trim();
         connectedWrap.setVisibility(View.GONE);
         disconnectedCard.setVisibility(View.VISIBLE);
+        String prefMode = RootShell.getChannelMode(this);
+        String title;
+        String fallbackMsg;
+        if (RootShell.CHANNEL_KSU.equals(prefMode)) {
+            title = "KSU 联动未就绪";
+            fallbackMsg = "未检测到已启用的 KSU 模块，请先启用模块或切换为「独立 Root」。";
+        } else if (RootShell.CHANNEL_ROOT.equals(prefMode)) {
+            title = "独立 Root 未授权";
+            fallbackMsg = "当前已锁定「独立 Root」，请授予 Root 权限或切换运行通道。";
+        } else {
+            title = "未连接模块或 Root";
+            fallbackMsg = "刷入 KSU 模块即可启用 KSU 联动，或授予 Root 权限后重试。";
+        }
+        String displayMsg = !lastDisconnectedMsg.isEmpty() ? lastDisconnectedMsg : fallbackMsg;
+        if (disconnectedTitle != null) disconnectedTitle.setText(title);
+        if (disconnectedMsg != null) disconnectedMsg.setText(displayMsg);
         if (!silent) {
-            showFloatingToast("err", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
+            showFloatingToast("err", displayMsg);
         }
     }
 
@@ -2628,6 +2844,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         boolean koOk = "1".equals(d.get("ko_supported"));
         boolean dtboActive = "1".equals(d.get("dtbo_active"));
         boolean fuseTripped = "1".equals(d.get("fuse_tripped"));
+        boolean bootDeferred = "1".equals(d.get("boot_deferred")) && !loaded && !fuseTripped;
         boolean autoStartOn = "1".equals(d.get("auto_start"));
         boolean ppsFirstOn = "1".equals(d.get("pps_first"));
         boolean ufcsDisabled = "1".equals(d.get("ufcs_disabled"));
@@ -2680,67 +2897,30 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
         channelDot.setBackground(dotBg);
 
-        // 2. Deep Obsidian-Cobalt Precision Hero Meter
-        String usbOnRaw = d.get("usb_online");
-        boolean usbOnline = "1".equals(usbOnRaw);
-        boolean usbOffline = "0".equals(usbOnRaw);
-        double rUsbV = usbOffline ? Double.NaN : parseDoubleOrNaN(d.get("usb_v"));
-        double rUsbI = usbOffline ? Double.NaN : parseDoubleOrNaN(d.get("usb_i"));
-        double usbV = !Double.isNaN(rUsbV) ? (rUsbV > 100000 ? rUsbV / 1e6 : rUsbV / 1e3) : Double.NaN;
-        double usbA = !Double.isNaN(rUsbI) ? (Math.abs(rUsbI) > 20000 ? Math.abs(rUsbI) / 1e6 : Math.abs(rUsbI) / 1e3) : Double.NaN;
+        // 2. Deep Obsidian-Cobalt Precision Hero Meter (unified OPlus / LuckyTool protocol telemetry)
+        OplusProtocolHelper.Telemetry t = OplusProtocolHelper.parse(this, d);
+        double usbV = t.usbV;
+        double usbA = t.usbA;
+        double battV = t.battV;
+        double c1 = t.c1;
+        double c2 = t.c2;
+        boolean hasDualCell = t.hasDualCell;
+        double displayBattV = t.displayBattV;
+        boolean charging = t.charging;
+        String protoLabel = t.protocolLabel;
+        double pW = t.powerW;
 
-        double rBattV = parseDoubleOrNaN(d.get("batt_v"));
-        double battV = !Double.isNaN(rBattV) ? (rBattV > 20000 ? rBattV / 1e6 : rBattV / 1e3) : Double.NaN;
-        double c1 = parseCellVolt(d.get("cell1_v"));
-        double c2 = parseCellVolt(d.get("cell2_v"));
-        boolean hasDualCell = capDualCell && !Double.isNaN(c1) && !Double.isNaN(c2);
-        double displayBattV = hasDualCell ? (c1 + c2) : battV;
-
-        double rBattI = parseDoubleOrNaN(d.get("batt_i"));
-        String battIUnit = d.get("batt_i_unit");
-        double battMa;
-        if (Double.isNaN(rBattI)) {
-            battMa = Double.NaN;
-        } else if ("mA".equalsIgnoreCase(battIUnit)) {
-            battMa = rBattI;
-        } else if ("uA".equalsIgnoreCase(battIUnit)) {
-            battMa = rBattI / 1000.0;
-        } else {
-            battMa = Math.abs(rBattI) > 50000 ? rBattI / 1000.0 : rBattI;
-        }
-
-        String chgStatus = d.get("chg_status");
-        boolean statusCharging = "Charging".equalsIgnoreCase(chgStatus);
-        boolean statusFull = "Full".equalsIgnoreCase(chgStatus);
-        boolean statusNotCharging = "Not charging".equalsIgnoreCase(chgStatus);
-        boolean statusDischarging = "Discharging".equalsIgnoreCase(chgStatus) || statusNotCharging;
-        boolean charging;
-        if (statusCharging) {
-            charging = true;
-        } else if (statusDischarging || statusFull || usbOffline) {
-            charging = false;
-        } else {
-            charging = usbOnline || (!Double.isNaN(battMa) && battMa < -50) || (!Double.isNaN(usbV) && usbV > 4.0);
-        }
-        String protoLabel = formatProtocolLabel(d, charging);
-        String stateWord = statusFull ? "已充满" : (charging ? "充电中" : (statusNotCharging && usbOnline ? "暂停充电" : "放电中"));
         GradientDrawable stDot = new GradientDrawable();
         stDot.setShape(GradientDrawable.OVAL);
         stDot.setColor(charging ? pal.meterMint : Color.parseColor("#D5E0FF"));
         meterStatusBar.setBackground(stDot);
-        meterStatusText.setText(stateWord + " / " + protoLabel);
+        meterStatusText.setText(t.stateWord + " / " + protoLabel);
         meterStatusText.setTextColor(Color.WHITE);
 
-        double pW = Double.NaN;
-        if (!Double.isNaN(displayBattV) && !Double.isNaN(battMa)) {
-            pW = displayBattV * Math.abs(battMa) / 1000.0;
-        } else if (!Double.isNaN(usbV) && !Double.isNaN(usbA) && usbA > 0.05) {
-            pW = Math.abs(usbV * usbA);
-        }
         meterWattsVal.setText(!Double.isNaN(pW) ? String.format(Locale.US, "%.2f", pW) : "—");
 
-        String usbSummary = "USB 输入 —";
-        if (charging && !Double.isNaN(usbV) && usbV > 3.5) {
+        String usbSummary = t.wireless ? "无线输入" : "USB 输入 —";
+        if (charging && !t.wireless && !Double.isNaN(usbV) && usbV > 3.5) {
             if (!Double.isNaN(usbA) && usbA > 0.05) {
                 usbSummary = String.format(Locale.US, "USB 输入 %.2f V · %.2f A", usbV, usbA);
             } else if (!Double.isNaN(pW) && pW > 0.5) {
@@ -2751,38 +2931,24 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
         meterUsbLine.setText(usbSummary);
 
-        int socInt = parseIntOr(d.get("soc"), -1);
+        int socInt = t.soc;
         meterSocBolt.setVisibility(charging ? View.VISIBLE : View.GONE);
         meterSocVal.setText(socInt >= 0 ? (socInt + "%") : "--%");
         meterSocMatrix.update(socInt, charging);
 
-        double t10 = parseDoubleOrNaN(d.get("temp_x10"));
-        meterTempVal.setText(!Double.isNaN(t10) ? String.format(Locale.US, "%.1f °C", t10 / 10.0) : "—");
+        meterTempVal.setText(!Double.isNaN(t.tempC) ? String.format(Locale.US, "%.1f °C", t.tempC) : "—");
         meterVoltVal.setText(!Double.isNaN(displayBattV) ? String.format(Locale.US, "%.3f V", displayBattV) : "—");
         renderDualCellStatus(hasDualCell, c1, c2, battV);
-        double signedCurrentA = Double.NaN;
-        if (!Double.isNaN(battMa)) {
-            boolean isIn = statusCharging ? true : (statusDischarging ? false : (charging || battMa < 0));
-            String sign = isIn ? "+" : "-";
-            signedCurrentA = (isIn ? 1.0 : -1.0) * (Math.abs(battMa) / 1000.0);
-            meterCurrVal.setText(String.format(Locale.US, "%s%.3f A", sign, Math.abs(battMa) / 1000.0));
+        if (!Double.isNaN(t.signedCurrentA)) {
+            String sign = t.signedCurrentA >= 0 ? "+" : "-";
+            meterCurrVal.setText(String.format(Locale.US, "%s%.3f A", sign, Math.abs(t.signedCurrentA)));
         } else {
             meterCurrVal.setText("—");
         }
 
-        double usbVSample = (!Double.isNaN(usbV) && usbV > 3.5) ? usbV : Double.NaN;
-        double usbPSample = (!Double.isNaN(usbVSample) && !Double.isNaN(usbA) && usbA > 0.01)
-                ? (usbVSample * usbA) : Double.NaN;
-        double cellVSample = (!Double.isNaN(c1) && !Double.isNaN(c2))
-                ? ((c1 + c2) * 0.5)
-                : ((!Double.isNaN(displayBattV) && capDualCell && displayBattV > 5.5) ? (displayBattV * 0.5) : displayBattV);
-        double tempC = !Double.isNaN(t10) ? t10 / 10.0 : Double.NaN;
-        String activeProfileTag = (loaded && activeW > 0)
-                ? (activeW + "W" + (activeBoost == 2 ? " 极速" : (activeBoost == 1 ? " 均衡" : "")))
-                : "";
         if (scopeStore != null) {
-            scopeStore.recordSample(System.currentTimeMillis(), signedCurrentA, pW, displayBattV, usbVSample,
-                    tempC, socInt, charging, protoLabel, activeProfileTag, usbPSample, cellVSample);
+            scopeStore.recordSample(System.currentTimeMillis(), t.signedCurrentA, pW, displayBattV, t.usbVSample,
+                    t.tempC, socInt, charging, protoLabel, t.activeProfileTag, t.usbPSample, t.cellVSample);
         }
         if (telemetryScope != null) {
             telemetryScope.refreshFromStore();
@@ -2867,6 +3033,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                                 String st = curP + "W" + (curB == 2 ? " · 极速" : (curB == 1 ? " · 均衡" : " 运行中"));
                                 ctlStatusText.setText(st);
                                 ctlStatusText.setTextColor(pal.green);
+                            } else if (bootDeferred) {
+                                ctlStatusText.setText("待拔线自启");
+                                ctlStatusText.setTextColor(pal.amber);
                             } else {
                                 ctlStatusText.setText(loaded ? "已热停用" : "就绪");
                                 ctlStatusText.setTextColor(pal.muted);
@@ -2919,6 +3088,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                             if (loaded && activeW > 0) {
                                 ctlStatusText.setText(activeW + "W" + (activeBoost > 0 ? " · 加速" : " 运行中"));
                                 ctlStatusText.setTextColor(pal.green);
+                            } else if (bootDeferred) {
+                                ctlStatusText.setText("待拔线自启");
+                                ctlStatusText.setTextColor(pal.amber);
                             } else {
                                 ctlStatusText.setText("就绪");
                                 ctlStatusText.setTextColor(pal.muted);
@@ -2970,16 +3142,17 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
 
         // 5. Status Details KV (strictly non-duplicated telemetry; DTBO rows strictly hidden when cap_dtbo == 0!)
+        String prefChannel = RootShell.getChannelMode(this);
+        boolean isKsuActive = viaDaemon || "ksu_linked".equals(runMode);
+        String channelSuffix = RootShell.CHANNEL_AUTO.equals(prefChannel) ? "（自动）" : "（固定）";
+        kvChannel.set((isKsuActive ? "KSU 联动" : "独立 Root") + channelSuffix + " ›", true);
+        kvChannel.value.setTextColor(pal.accent);
+
         String fwOrKver = cleanFirmwareLabel(adapter, matchedFw, shortKver);
         String modTag = (modVer != null && !modVer.isEmpty()) ? (" (" + modVer + ")") : "";
         kvDeviceKernel.set(model + " · " + fwOrKver + modTag, true);
 
-        if (koName != null && !koName.isEmpty()) {
-            kvModule.set(koName + (loaded ? " · 已加载" : " · 未加载"), true);
-            kvModule.value.setTextColor(loaded ? pal.green : pal.muted);
-        } else {
-            kvModule.set("", false);
-        }
+        renderKoDriverStatus(d, adapter, koName, loaded, isKsuActive, dtboActive, koOk, bootDeferred, configW);
 
         boolean showDtboDetails = capDtbo && lastDtbo != null && lastDtboState != null;
         if (showDtboDetails) {
@@ -3034,12 +3207,14 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
 
         String soh = d.get("soh");
-        String rawProto = d.get("usb_proto");
         StringBuilder hp = new StringBuilder();
         if (soh != null && !soh.isEmpty()) hp.append(soh).append("%");
-        if (rawProto != null && !rawProto.isEmpty() && !"Unknown".equalsIgnoreCase(rawProto)) {
+        if (t.pluggedOnline || charging) {
             if (hp.length() > 0) hp.append(" · ");
-            hp.append(rawProto);
+            hp.append(protoLabel);
+            if (t.negotiatedWattage > 0) {
+                hp.append(' ').append(t.negotiatedWattage).append('W');
+            }
         }
         kvHealthProto.set(hp.toString(), hp.length() > 0);
 
@@ -3049,6 +3224,143 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         } else {
             kvFuse.set("", false);
         }
+    }
+
+    private void renderKoDriverStatus(Map<String, String> d, String adapter, String koName,
+                                      boolean loaded, boolean isKsuActive, boolean dtboActive, boolean koOk,
+                                      boolean bootDeferred, int configW) {
+        if (koName == null || koName.isEmpty()) {
+            kvModule.set("", false);
+            if (koRebootBanner != null) koRebootBanner.setVisibility(View.GONE);
+            return;
+        }
+
+        String expRevStr = d.get("ko_expected_rev");
+        boolean hasRevMeta = !isEmpty(expRevStr);
+        boolean showBannerInDyn = !dtboActive && koOk;
+
+        if (!hasRevMeta && "pjx110".equals(adapter) && isKsuActive) {
+            // Connected to legacy KSU bridge (< v1.3.0-rc9) that does not emit ko_source/ko_rev
+            if (loaded) {
+                kvModule.set("KSU 模块 · 旧版（建议升级 rc9+）", true);
+                kvModule.value.setTextColor(pal.amber);
+                showKoBanner(showBannerInDyn, false,
+                        "当前 KSU 模块版本较旧，无法识别驱动来源，建议升级至 v1.3.0-rc9+ 或切至独立 Root",
+                        "切换通道", this::showChannelDialog);
+            } else {
+                kvModule.set("未加载 · KSU 模块旧版", true);
+                kvModule.value.setTextColor(pal.muted);
+                if (koRebootBanner != null) koRebootBanner.setVisibility(View.GONE);
+            }
+            return;
+        }
+
+        int loadedRev = parseIntOr(d.get("ko_loaded_rev"), 0);
+        int expRev = parseIntOr(expRevStr, "pjx110".equals(adapter) ? 3 : 1);
+        String src = d.get("ko_loaded_source");
+        if (src == null || src.isEmpty()) src = loaded ? "legacy" : "none";
+        boolean isLatest = !"0".equals(d.get("ko_is_latest"));
+        boolean chanMatch = !"0".equals(d.get("ko_channel_match"));
+        boolean needReboot = "1".equals(d.get("ko_need_reboot"));
+        boolean hotReloadable = "1".equals(d.get("ko_hot_reloadable"));
+        String reason = d.get("ko_reboot_reason");
+        String revTag = expRev > 1 ? (" (r" + (loadedRev > 0 ? loadedRev : expRev) + ")") : "";
+        String wantChan = isKsuActive ? "KSU" : "APK";
+
+        if (!loaded) {
+            if (bootDeferred) {
+                String defReason = d.get("boot_deferred_reason");
+                int targetW = configW > 0 ? configW : 55;
+                String readyRev = expRev > 1 ? (" (r" + expRev + ")") : "";
+                kvModule.set("待拔线自启 · " + wantChan + " 最新" + readyRev, true);
+                kvModule.value.setTextColor(pal.amber);
+                showKoBanner(showBannerInDyn, false,
+                        !isEmpty(defReason) ? defReason : ("开机时正在快充，拔线后自动启用 " + targetW + "W"),
+                        "立即启用", () -> {
+                            if (!busy) runMutation("apply", String.valueOf(targetW), "", "已启用 " + targetW + "W");
+                        });
+            } else if (!isLatest) {
+                kvModule.set("未加载 · " + wantChan + " 驱动非最新", true);
+                kvModule.value.setTextColor(pal.amber);
+                showKoBanner(showBannerInDyn, false,
+                        !isEmpty(reason) ? reason : "当前 KSU 模块驱动非最新，建议升级模块或切至独立 Root",
+                        "切换通道", this::showChannelDialog);
+            } else {
+                String readyRev = expRev > 1 ? (" (r" + expRev + ")") : "";
+                kvModule.set("未加载 · " + wantChan + " 最新就绪" + readyRev, true);
+                kvModule.value.setTextColor(pal.muted);
+                if (koRebootBanner != null) koRebootBanner.setVisibility(View.GONE);
+            }
+            return;
+        }
+
+        String srcText = "ksu".equals(src) ? "KSU 模块" : ("apk".equals(src) ? "APK 内置" : "旧版驱动");
+
+        if (isLatest && chanMatch) {
+            kvModule.set(srcText + " · 最新" + revTag, true);
+            kvModule.value.setTextColor(pal.green);
+            if (koRebootBanner != null) koRebootBanner.setVisibility(View.GONE);
+            return;
+        }
+
+        if (hotReloadable) {
+            String detail = !isLatest ? (srcText + " · 非最新 · 需热重载") : (srcText + " · 待热切至 " + wantChan);
+            kvModule.set(detail, true);
+            kvModule.value.setTextColor(pal.amber);
+            showKoBanner(showBannerInDyn, !isLatest,
+                    !isEmpty(reason) ? reason : "点击「重新应用」即可热切换至当前通道最新驱动",
+                    "重新应用", () -> {
+                        if (!busy) runMutation("apply", String.valueOf(selectedWatt), "", "已重新加载当前通道驱动");
+                    });
+            return;
+        }
+
+        if (!isLatest) {
+            if (needReboot) {
+                String rTxt = loadedRev > 0 ? (" (r" + loadedRev + ")") : "";
+                kvModule.set(srcText + rTxt + " · 非最新 · 需重启", true);
+                kvModule.value.setTextColor(pal.danger);
+                final String finalReason = !isEmpty(reason) ? reason : "内核内存仍驻留旧版驱动，请重启手机生效最新版";
+                showKoBanner(showBannerInDyn, true, finalReason, "立即重启", () -> confirmKoReboot(finalReason));
+            } else {
+                String rTxt = loadedRev > 0 ? (" (r" + loadedRev + ")") : "";
+                kvModule.set(srcText + rTxt + " · 非最新", true);
+                kvModule.value.setTextColor(pal.amber);
+                showKoBanner(showBannerInDyn, false,
+                        !isEmpty(reason) ? reason : "当前 KSU 模块驱动非最新，请升级至 v1.3.0-rc9+ 并重启或切至独立 Root",
+                        "切换通道", this::showChannelDialog);
+            }
+            return;
+        }
+
+        // Latest rev, but loaded by the other channel (KSU vs APK)
+        kvModule.set(srcText + revTag + " · 需重启切至 " + wantChan, true);
+        kvModule.value.setTextColor(pal.amber);
+        final String crossReason = !isEmpty(reason)
+                ? reason
+                : ("内存仍运行" + srcText + "驱动，重启后生效" + (isKsuActive ? " KSU 模块" : " APK 内置") + "驱动");
+        showKoBanner(showBannerInDyn, false, crossReason, "立即重启", () -> confirmKoReboot(crossReason));
+    }
+
+    private void showKoBanner(boolean allowShow, boolean danger, String msg, String btnLabel, Runnable onClick) {
+        if (koRebootBanner == null) return;
+        if (!allowShow) {
+            koRebootBanner.setVisibility(View.GONE);
+            return;
+        }
+        koRebootBanner.setVisibility(View.VISIBLE);
+        if (danger) {
+            koRebootBanner.setBackground(roundedStrokeBox(pal.turboBg, pal.turboStroke, 14, 1));
+            koRebootText.setTextColor(pal.turboInk);
+            koRebootBtn.setBackground(roundedBox(pal.turboAccent, 9));
+        } else {
+            koRebootBanner.setBackground(roundedStrokeBox(pal.boostBg, pal.boostStroke, 14, 1));
+            koRebootText.setTextColor(pal.boostInk);
+            koRebootBtn.setBackground(roundedBox(pal.boostSwitch, 9));
+        }
+        koRebootText.setText(msg);
+        koRebootBtn.setText(btnLabel);
+        koRebootBtn.setOnClickListener(v -> onClick.run());
     }
 
     private void renderDualCellStatus(boolean hasDualCell, double c1, double c2, double singleBattV) {
@@ -3125,8 +3437,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (mySeq != stateSeq.get()) return;
-                if (res.code == RootShell.ERR_ROOT_DENIED) {
-                    renderDisconnected(silent);
+                if (res.code == RootShell.ERR_ROOT_DENIED || res.code == RootShell.ERR_CHANNEL_UNAVAILABLE) {
+                    renderDisconnected(silent, res.stderr.trim());
                     return;
                 }
                 if (res.code != 0) {
@@ -3156,7 +3468,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
     private void applyLogResult(RootShell.Result res) {
         if (res == null) return;
-        if (res.code == RootShell.ERR_ROOT_DENIED) {
+        if (res.code == RootShell.ERR_ROOT_DENIED || res.code == RootShell.ERR_CHANNEL_UNAVAILABLE) {
             lastLogs = res.stderr.isEmpty() ? "未连接模块或 Root" : res.stderr.trim();
         } else {
             String txt = !res.stdout.trim().isEmpty() ? res.stdout.trim() : res.stderr.trim();
@@ -3192,11 +3504,15 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                     String msg = !err.isEmpty() ? err : (!out.isEmpty() ? out : ("失败 (rc=" + res.code + ")"));
                     showFloatingToast("err", msg);
                 }
-                if (mySeq == stateSeq.get() && stRes != null && stRes.code == 0) {
-                    Map<String, String> data = RootShell.parseKv(stRes.stdout);
-                    lastStatus = data;
-                    lastViaDaemon = stRes.viaDaemon;
-                    renderStatus(data, stRes.viaDaemon);
+                if (mySeq == stateSeq.get() && stRes != null) {
+                    if (stRes.code == RootShell.ERR_ROOT_DENIED || stRes.code == RootShell.ERR_CHANNEL_UNAVAILABLE) {
+                        renderDisconnected(true, stRes.stderr.trim());
+                    } else if (stRes.code == 0) {
+                        Map<String, String> data = RootShell.parseKv(stRes.stdout);
+                        lastStatus = data;
+                        lastViaDaemon = stRes.viaDaemon;
+                        renderStatus(data, stRes.viaDaemon);
+                    }
                 }
                 if (logRes != null) {
                     applyLogResult(logRes);
@@ -3615,12 +3931,16 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         private boolean expanded = false;
 
         ChevronIconView(Context ctx, int color) {
+            this(ctx, color, 1.7f);
+        }
+
+        ChevronIconView(Context ctx, int color, float strokeDp) {
             super(ctx);
             paint.setColor(color);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
-            paint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 1.7f);
+            paint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * strokeDp);
         }
 
         void setExpanded(boolean v) {

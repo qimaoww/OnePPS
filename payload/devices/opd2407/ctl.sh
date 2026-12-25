@@ -14,6 +14,9 @@ TRIPPED_FILE="$SHARED_DIR/boot_tripped"
 SERVICE_DIR="/data/adb/service.d"
 SERVICE_HOOK="$SERVICE_DIR/opd2407_pps_boot.sh"
 BOOT_LOCK="/dev/.opd2407_pps_boot.lock"
+KO_META_FILE="/dev/.onepps_opd2407_ko_meta"
+BOOT_DEFERRED="/dev/.onepps_opd2407_boot_deferred"
+BOOT_WATCH_LOCK="/dev/.onepps_opd2407_boot_watch.lock"
 MODULE_NAME="opd2407_pps_cpa"
 
 BOOT_SETTLE_SEC=15
@@ -24,6 +27,7 @@ AUTO_START=1
 BOOST=0
 
 ksu_module_active() {
+  [ "${ONEPPS_FORCE_STANDALONE:-0}" != "1" ] && \
   [ -x "$KSU_MOD_DIR/ctl.sh" ] && [ ! -f "$KSU_MOD_DIR/disable" ] && [ ! -f "$KSU_MOD_DIR/remove" ]
 }
 
@@ -93,6 +97,43 @@ EOF
 
 is_loaded() {
   grep -q "^${MODULE_NAME} " /proc/modules 2>/dev/null
+}
+
+record_ko_meta() {
+  _src="apk"
+  ksu_module_active && _src="ksu"
+  _sha=""
+  if [ -f "$1" ] && command -v sha256sum >/dev/null 2>&1; then
+    _sha="$(sha256sum "$1" 2>/dev/null | awk '{print tolower($1)}')"
+  fi
+  printf 'source=%s\nko_sha=%s\n' "$_src" "$_sha" > "$KO_META_FILE" 2>/dev/null || true
+}
+
+clear_ko_meta() {
+  rm -f "$KO_META_FILE" 2>/dev/null || true
+}
+
+fast_charge_active() {
+  _uon="$(read_node /sys/class/power_supply/usb/online)"
+  _aon="$(read_node /sys/class/power_supply/ac/online)"
+  if [ "$_uon" != "1" ] && [ "$_aon" != "1" ]; then
+    return 1
+  fi
+  _pps="$(read_node /sys/class/oplus_chg/battery/ppschg_ing)"
+  case "$_pps" in 1|2|3|4) return 0 ;; esac
+  _vooc="$(read_node /sys/class/oplus_chg/battery/voocchg_ing)"
+  [ "$_vooc" = "1" ] && return 0
+  _ufast="$(read_node /sys/class/oplus_chg/usb/fast_chg_type)"
+  case "$_ufast" in 1|2|3|4|5|6) return 0 ;; esac
+  _bfast="$(read_node /sys/class/oplus_chg/battery/fast_charge)"
+  [ "$_bfast" = "1" ] && return 0
+  _utraw="$(read_node /sys/class/power_supply/usb/usb_type)"
+  _ut="$(extract_bracket "$_utraw")"
+  [ -z "$_ut" ] && _ut="$(read_node /sys/class/power_supply/usb/real_type)"
+  case "$_ut" in
+    PD|PD_DRP|PD_PPS|PPS|UFCS|VOOC|SUPERVOOC|SVOOC|QC*|HVDCP*) return 0 ;;
+  esac
+  return 1
 }
 
 read_node() {
@@ -193,9 +234,9 @@ cmd_status() {
   MOD_VERSION=""
   if ksu_module_active; then
     MOD_ACTIVE=1
-  fi
-  if [ -r "$KSU_MOD_DIR/module.prop" ]; then
-    MOD_VERSION="$(sed -n 's/^version=//p' "$KSU_MOD_DIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')"
+    if [ -r "$KSU_MOD_DIR/module.prop" ]; then
+      MOD_VERSION="$(sed -n 's/^version=//p' "$KSU_MOD_DIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')"
+    fi
   fi
   COOLDOWN_VAL=""
   COOLDOWN_VOTER=""
@@ -208,17 +249,39 @@ cmd_status() {
   DEVICE="$(getprop ro.product.device)"
   BUILD_VER="$(getprop ro.build.display.id)"
   SOC="$(read_node /sys/class/power_supply/battery/capacity)"
+  CHG_STATUS="$(read_node /sys/class/power_supply/battery/status)"
   TEMP_X10="$(read_node /sys/class/power_supply/battery/temp)"
   BATT_V="$(read_node /sys/class/power_supply/battery/voltage_now)"
   BATT_I="$(read_node /sys/class/power_supply/battery/current_now)"
-  USB_V="$(read_node /sys/class/power_supply/usb/voltage_now)"
-  USB_I="$(read_node /sys/class/power_supply/usb/current_now)"
+  BATT_I_UNIT="uA"
+  if [ -d /sys/class/oplus_chg/battery ] || [ "$(read_node /sys/class/power_supply/battery/model_name)" = "oplus battery" ]; then
+    BATT_I_UNIT="mA"
+  fi
+  USB_ON="$(read_node /sys/class/power_supply/usb/online)"
+  AC_ON="$(read_node /sys/class/power_supply/ac/online)"
+  if [ "$USB_ON" = "1" ] || [ "$AC_ON" = "1" ]; then
+    USB_ON=1
+  elif [ "$USB_ON" = "0" ] || [ "$AC_ON" = "0" ]; then
+    USB_ON=0
+  fi
+  WLS_ON="$(read_node /sys/class/power_supply/wireless/online)"
+  if [ "$USB_ON" = "0" ]; then
+    USB_V=""
+    USB_I=""
+  else
+    USB_V="$(read_node /sys/class/power_supply/usb/voltage_now)"
+    USB_I="$(read_node /sys/class/power_supply/usb/current_now)"
+  fi
   USB_TYPE_RAW="$(read_node /sys/class/power_supply/usb/usb_type)"
   USB_PROTO="$(extract_bracket "$USB_TYPE_RAW")"
+  [ -z "$USB_PROTO" ] && USB_PROTO="$(read_node /sys/class/power_supply/usb/real_type)"
   [ -z "$USB_PROTO" ] && USB_PROTO="$(read_node /sys/class/power_supply/usb/type)"
   PPS_ING="$(read_node /sys/class/oplus_chg/battery/ppschg_ing)"
   PPS_PWR="$(read_node /sys/class/oplus_chg/battery/ppschg_power)"
-  FAST_CHG="$(read_node /sys/class/oplus_chg/battery/fast_charge)"
+  VOOC_ING="$(read_node /sys/class/oplus_chg/battery/voocchg_ing)"
+  USB_FAST_CHG="$(read_node /sys/class/oplus_chg/usb/fast_chg_type)"
+  FAST_CHG="$USB_FAST_CHG"
+  [ -z "$FAST_CHG" ] && FAST_CHG="$(read_node /sys/class/oplus_chg/battery/fast_charge)"
   SOH="$(read_node /sys/class/oplus_chg/battery/battery_soh)"
 
   printf 'model=%s\n' "$MODEL"
@@ -242,15 +305,82 @@ cmd_status() {
   printf 'fuse_tripped=%s\n' "$FUSE_TRIPPED"
   printf 'fuse_reason=%s\n' "$FUSE_REASON"
   printf 'soc=%s\n' "$SOC"
+  printf 'chg_status=%s\n' "$CHG_STATUS"
   printf 'temp_x10=%s\n' "$TEMP_X10"
   printf 'batt_v=%s\n' "$BATT_V"
   printf 'batt_i=%s\n' "$BATT_I"
+  printf 'batt_i_unit=%s\n' "$BATT_I_UNIT"
+  printf 'usb_online=%s\n' "${USB_ON:-0}"
+  printf 'wireless_online=%s\n' "${WLS_ON:-0}"
   printf 'usb_v=%s\n' "$USB_V"
   printf 'usb_i=%s\n' "$USB_I"
   printf 'usb_proto=%s\n' "$USB_PROTO"
   printf 'ppschg_ing=%s\n' "$PPS_ING"
   printf 'ppschg_power=%s\n' "$PPS_PWR"
+  printf 'vooc_active=%s\n' "$VOOC_ING"
+  printf 'usb_fast_chg_type=%s\n' "$USB_FAST_CHG"
   printf 'fast_charge=%s\n' "$FAST_CHG"
+  KO_LOADED_SRC="none"
+  KO_LOADED_REV="0"
+  KO_IS_LATEST="1"
+  KO_CHANNEL_MATCH="1"
+  KO_NEED_REBOOT="0"
+  KO_REBOOT_REASON=""
+  if [ "$LOADED" = "1" ]; then
+    KO_LOADED_SRC="legacy"
+    _meta_sha=""
+    if [ -r "$KO_META_FILE" ]; then
+      _ms="$(sed -n 's/^source=//p' "$KO_META_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
+      _meta_sha="$(sed -n 's/^ko_sha=//p' "$KO_META_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
+      case "$_ms" in ksu|apk) KO_LOADED_SRC="$_ms" ;; esac
+    fi
+    _disk_sha=""
+    if [ -f "$KO_FILE" ] && command -v sha256sum >/dev/null 2>&1; then
+      _disk_sha="$(sha256sum "$KO_FILE" 2>/dev/null | awk '{print tolower($1)}')"
+    fi
+    if [ "$KO_LOADED_SRC" = "legacy" ]; then
+      KO_IS_LATEST="0"
+      KO_LOADED_REV="0"
+      KO_CHANNEL_MATCH="0"
+      KO_REBOOT_REASON="内存中驱动来源未知或较旧，点击「应用设置」即可热重载为最新驱动"
+    else
+      KO_LOADED_REV="1"
+      if [ -n "$_disk_sha" ] && [ -n "$_meta_sha" ] && [ "$_disk_sha" != "$_meta_sha" ]; then
+        KO_IS_LATEST="0"
+        KO_LOADED_REV="0"
+        KO_REBOOT_REASON="内存中驱动与当前最新文件不一致，点击「应用设置」即可热重载更新"
+      fi
+      _want_src="apk"
+      [ "$RUN_MODE" = "ksu_linked" ] && _want_src="ksu"
+      if [ "$KO_LOADED_SRC" != "$_want_src" ]; then
+        KO_CHANNEL_MATCH="0"
+        if [ -z "$KO_REBOOT_REASON" ]; then
+          if [ "$_want_src" = "apk" ]; then
+            KO_REBOOT_REASON="当前为独立 Root，但内存仍运行 KSU 模块驱动，点击「应用设置」即可热切换"
+          else
+            KO_REBOOT_REASON="当前为 KSU 联动，但内存仍运行 APK 内置驱动，点击「应用设置」即可热切换"
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  printf 'ko_loaded_source=%s\n' "$KO_LOADED_SRC"
+  printf 'ko_loaded_rev=%s\n' "$KO_LOADED_REV"
+  printf 'ko_expected_rev=1\n'
+  printf 'ko_is_latest=%s\n' "$KO_IS_LATEST"
+  printf 'ko_channel_match=%s\n' "$KO_CHANNEL_MATCH"
+  printf 'ko_need_reboot=%s\n' "$KO_NEED_REBOOT"
+  printf 'ko_hot_reloadable=1\n'
+  printf 'ko_reboot_reason=%s\n' "$KO_REBOOT_REASON"
+  BOOT_DEF="0"
+  BOOT_DEF_REASON=""
+  if [ "$LOADED" = "0" ] && [ "$FUSE_TRIPPED" = "0" ] && [ "$AUTO_START" = "1" ] && [ -f "$BOOT_DEFERRED" ]; then
+    BOOT_DEF="1"
+    BOOT_DEF_REASON="开机时正在快充，拔线后自动启用 ${PPS_MAX_W}W"
+  fi
+  printf 'boot_deferred=%s\n' "$BOOT_DEF"
+  printf 'boot_deferred_reason=%s\n' "$BOOT_DEF_REASON"
   printf 'soh=%s\n' "$SOH"
 }
 
@@ -294,6 +424,8 @@ cmd_apply() {
   fi
 
   if insmod "$KO_FILE" dry_run=0 pps_max_w="$PPS_MAX_W" boost="$BOOST" 2>&1; then
+    record_ko_meta "$KO_FILE"
+    rm -f "$BOOT_DEFERRED" 2>/dev/null || true
     log "APPLY OK: pps_max_w=${PPS_MAX_W} boost=${BOOST}"
     if [ "$BOOST" = "1" ]; then
       echo "已生效 ${PPS_MAX_W}W（充电加速已开）"
@@ -313,6 +445,7 @@ cmd_disable() {
   set_cooldown_force 0
   if is_loaded; then
     if rmmod "$MODULE_NAME" 2>&1; then
+      clear_ko_meta
       log "DISABLE OK: stock CPA restored"
       echo "已还原原厂协议表与温控"
       exit 0
@@ -363,6 +496,7 @@ cmd_set_boost() {
     KO_FILE="$MODDIR/ko/${KVER}/${MODULE_NAME}.ko"
     if verify_ko_hash "$KVER" "$KO_FILE" && rmmod "$MODULE_NAME" 2>/dev/null; then
       if insmod "$KO_FILE" dry_run=0 pps_max_w="$PPS_MAX_W" boost="$BOOST" 2>/dev/null; then
+        record_ko_meta "$KO_FILE"
         log "BOOST=${VAL} applied cleanly via reload"
         if [ "$VAL" = "1" ]; then
           echo "已开启充电加速（COOL_DOWN=0 + 亮屏不降流）"
@@ -434,7 +568,7 @@ cmd_set_autoboot() {
     fi
   else
     remove_service_hook
-    rm -f "$PENDING_FILE" 2>/dev/null || true
+    rm -f "$PENDING_FILE" "$BOOT_DEFERRED" 2>/dev/null || true
     log "AUTOBOOT OFF"
     echo "已关闭开机自启"
   fi
@@ -515,11 +649,20 @@ cmd_boot_run() {
     exit 0
   fi
 
+  if fast_charge_active; then
+    printf 'state=waiting_unplug\nw=%s\nboost=%s\n' "$PPS_MAX_W" "$BOOST" > "$BOOT_DEFERRED" 2>/dev/null || true
+    log "BOOT DEFERRED: fast charge active, spawning boot_watch"
+    /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
+    exit 0
+  fi
+
   printf '%s kver=%s w=%s boost=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$KVER" "$PPS_MAX_W" "$BOOST" > "$PENDING_FILE"
   sync
 
   log "BOOT LOAD: insmod $KO_FILE pps_max_w=${PPS_MAX_W} boost=${BOOST}"
   if insmod "$KO_FILE" dry_run=0 pps_max_w="$PPS_MAX_W" boost="$BOOST" >> "$LOG" 2>&1; then
+    record_ko_meta "$KO_FILE"
+    rm -f "$BOOT_DEFERRED" 2>/dev/null || true
     log "BOOT OK: loaded, watching ${WATCH_WINDOW_SEC}s before clearing sentinel"
     sleep "$WATCH_WINDOW_SEC"
     rm -f "$PENDING_FILE"
@@ -529,9 +672,73 @@ cmd_boot_run() {
     rc=$?
     rm -f "$PENDING_FILE"
     sync
-    log "BOOT ERR: insmod returned rc=${rc} (kernel untouched)"
+    if fast_charge_active; then
+      printf 'state=waiting_unplug\nw=%s\nboost=%s\n' "$PPS_MAX_W" "$BOOST" > "$BOOT_DEFERRED" 2>/dev/null || true
+      log "BOOT DEFERRED (race): rc=${rc} while fast charging, spawning boot_watch"
+      /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
+    else
+      log "BOOT ERR: insmod returned rc=${rc} (kernel untouched)"
+    fi
   fi
   exit 0
+}
+
+cmd_boot_watch() {
+  if ! mkdir "$BOOT_WATCH_LOCK" 2>/dev/null; then
+    _old_pid="$(cat "$BOOT_WATCH_LOCK/pid" 2>/dev/null || true)"
+    if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
+      exit 0
+    fi
+    rm -rf "$BOOT_WATCH_LOCK" 2>/dev/null || true
+    mkdir "$BOOT_WATCH_LOCK" 2>/dev/null || exit 0
+  fi
+  printf '%s\n' "$$" > "$BOOT_WATCH_LOCK/pid" 2>/dev/null || true
+  trap 'rm -rf "$BOOT_WATCH_LOCK" 2>/dev/null || true' EXIT INT TERM HUP
+
+  _i=0
+  while [ "$_i" -lt 28800 ]; do
+    if [ -f "$TRIPPED_FILE" ] || is_loaded; then
+      rm -f "$BOOT_DEFERRED" 2>/dev/null || true
+      exit 0
+    fi
+    load_cfg
+    if [ "$AUTO_START" != "1" ]; then
+      rm -f "$BOOT_DEFERRED" 2>/dev/null || true
+      exit 0
+    fi
+    if ! fast_charge_active; then
+      sleep 2
+      if ! fast_charge_active && ! is_loaded; then
+        KVER="$(uname -r)"
+        KO_FILE="$MODDIR/ko/${KVER}/${MODULE_NAME}.ko"
+        if ! verify_ko_hash "$KVER" "$KO_FILE"; then
+          rm -f "$BOOT_DEFERRED" 2>/dev/null || true
+          exit 0
+        fi
+        printf '%s kver=%s w=%s boost=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$KVER" "$PPS_MAX_W" "$BOOST" > "$PENDING_FILE"
+        sync
+        if insmod "$KO_FILE" dry_run=0 pps_max_w="$PPS_MAX_W" boost="$BOOST" >> "$LOG" 2>&1; then
+          record_ko_meta "$KO_FILE"
+          rm -f "$BOOT_DEFERRED" 2>/dev/null || true
+          sleep 5
+          rm -f "$PENDING_FILE"
+          sync
+          log "BOOT WATCH OK: auto-loaded ${PPS_MAX_W}W after unplug"
+          exit 0
+        else
+          rm -f "$PENDING_FILE"
+          sync
+          if ! fast_charge_active; then
+            rm -f "$BOOT_DEFERRED" 2>/dev/null || true
+            exit 0
+          fi
+        fi
+      fi
+    fi
+    sleep 3
+    _i=$((_i + 1))
+  done
+  rm -f "$BOOT_DEFERRED" 2>/dev/null || true
 }
 
 cmd_logs() {
@@ -552,6 +759,7 @@ case "$1" in
   dry_run)      cmd_dry_run ;;
   set_autoboot) cmd_set_autoboot "$2" ;;
   boot_run)     cmd_boot_run ;;
+  boot_watch)   cmd_boot_watch ;;
   logs)         cmd_logs ;;
   *)
     echo "Usage: $0 {status|apply [18..55]|disable|set_boost <0|1>|dry_run|set_autoboot <0|1>|boot_run|logs}" >&2

@@ -198,9 +198,11 @@ emit_common_telemetry() {
   _usb_proto="$(extract_bracket "$_usb_type_raw")"
   [ -z "$_usb_proto" ] && _usb_proto="$(read_node "$_usb/real_type")"
   [ -z "$_usb_proto" ] && _usb_proto="$(read_node "$_usb/type")"
+  _wls_on="$(read_node "$_ps/wireless/online")"
   _pps_ing="$(read_node "$_oplus/ppschg_ing")"
   _vooc_ing="$(read_node "$_oplus/voocchg_ing")"
-  _fast_chg="$(read_node /sys/class/oplus_chg/usb/fast_chg_type)"
+  _usb_fast_chg="$(read_node /sys/class/oplus_chg/usb/fast_chg_type)"
+  _fast_chg="$_usb_fast_chg"
   [ -z "$_fast_chg" ] && _fast_chg="$(read_node "$_oplus/fast_charge")"
   _soh="$(read_node "$_oplus/battery_soh")"
 
@@ -220,21 +222,28 @@ emit_common_telemetry() {
   kv batt_i "$_batt_i"
   kv batt_i_unit "$_bat_i_unit"
   kv usb_online "${_usb_on:-0}"
+  kv wireless_online "${_wls_on:-0}"
   kv usb_v "$_usb_v"
   kv usb_i "$_usb_i"
   kv usb_proto "$_usb_proto"
   kv ppschg_ing "$_pps_ing"
   kv vooc_active "$_vooc_ing"
+  kv usb_fast_chg_type "$_usb_fast_chg"
   kv fast_charge "$_fast_chg"
   kv soh "$_soh"
 }
 
 # ---- OPD2407 Adapter Wrapper ----
 
+opd2407_ksu_active() {
+  [ "${ONEPPS_FORCE_STANDALONE:-0}" != "1" ] && \
+  [ -x /data/adb/modules/opd2407_pps/ctl.sh ] && \
+  [ ! -f /data/adb/modules/opd2407_pps/disable ] && \
+  [ ! -f /data/adb/modules/opd2407_pps/remove ]
+}
+
 opd2407_ctl_path() {
-  if [ -x /data/adb/modules/opd2407_pps/ctl.sh ] && \
-     [ ! -f /data/adb/modules/opd2407_pps/disable ] && \
-     [ ! -f /data/adb/modules/opd2407_pps/remove ]; then
+  if opd2407_ksu_active; then
     echo "/data/adb/modules/opd2407_pps/ctl.sh"
   else
     echo "$ONEPPS_DIR/devices/opd2407/ctl.sh"
@@ -243,6 +252,10 @@ opd2407_ctl_path() {
 
 handle_opd2407() {
   _act="$1"; _arg1="${2:-}"; _arg2="${3:-}"
+  if [ "$_act" != "boot_run" ] && [ "${ONEPPS_FORCE_KSU:-0}" = "1" ] && ! opd2407_ksu_active; then
+    echo "未检测到 OPD2407-PPS 模块，请先启用或切至「独立 Root」" >&2
+    exit 14
+  fi
   _ctl="$(opd2407_ctl_path)"
   case "$_act" in
     status)
@@ -329,6 +342,10 @@ handle_pjx110() {
 
 handle_generic() {
   _act="$1"; _arg1="${2:-}"; _arg2="${3:-}"
+  if [ "$_act" != "boot_run" ] && [ "${ONEPPS_FORCE_KSU:-0}" = "1" ]; then
+    echo "当前机型无 KSU 联动模块，请切至「独立 Root」或「自动选择」" >&2
+    exit 14
+  fi
   case "$_act" in
     status)
       emit_common_telemetry
