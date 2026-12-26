@@ -196,7 +196,7 @@ foreach ($pf in $PayloadFiles) {
 # Strict SHA-256 verification of all bundled device kernel payloads
 $PjxKo = Join-Path $Stage "assets\payload\devices\pjx110\pjx110_pps_runtime.ko"
 $PjxProf = Join-Path $Stage "assets\payload\devices\pjx110\zeroflash_profiles.tsv"
-if ((Get-FileHash $PjxKo -Algorithm SHA256).Hash.ToLower() -ne "d1321cbd82c2fe7350e825c8533216f60d407450dc057210b54a78887ee12deb") {
+if ((Get-FileHash $PjxKo -Algorithm SHA256).Hash.ToLower() -ne "9ef054ed312026b5b5b8f19bd57deb2a3673ce83c6957b0aa44109498c0aa06d") {
   throw "PJX110 pjx110_pps_runtime.ko SHA-256 mismatch!"
 }
 if ((Get-FileHash $PjxProf -Algorithm SHA256).Hash.ToLower() -ne "7b04bf659ffe910a3d0ce5861fef40c3a17e162902d84f53614acfa4c33823de") {

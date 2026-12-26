@@ -208,7 +208,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private boolean updateChecking = false;
     private boolean startupUpdatePrompted = false;
     private UpdateChecker.CheckResult availableUpdate = null;
-    private String appVersionName = "1.2.3";
+    private String appVersionName = "1.2.4";
     private BroadcastReceiver oplusBatteryReceiver = null;
     private boolean userTouchedWatt = false;
     private boolean isResumed = false;
@@ -2014,7 +2014,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 return pi.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "1.2.3";
+        return "1.2.4";
     }
 
     private void renderUpdateState() {

@@ -17,9 +17,9 @@ ZF_WATCH_LOCK="/dev/.onepps_boot_watch.lock"
 
 ZF_KO="$DEV_DIR/pjx110_pps_runtime.ko"
 ZF_PROFILES="$DEV_DIR/zeroflash_profiles.tsv"
-ZF_EXPECTED_KO_SHA="d1321cbd82c2fe7350e825c8533216f60d407450dc057210b54a78887ee12deb"
+ZF_EXPECTED_KO_SHA="9ef054ed312026b5b5b8f19bd57deb2a3673ce83c6957b0aa44109498c0aa06d"
 ZF_EXPECTED_PROFILES_SHA="7b04bf659ffe910a3d0ce5861fef40c3a17e162902d84f53614acfa4c33823de"
-ZF_EXPECTED_KO_REV="4"
+ZF_EXPECTED_KO_REV="5"
 
 ZF_MOD_PARAMS="/sys/module/pjx110_pps_runtime/parameters"
 ZF_DT_PPS="/sys/firmware/devicetree/base/soc/oplus,pps_charge"
