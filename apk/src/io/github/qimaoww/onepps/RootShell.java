@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit;
 
 public final class RootShell {
     public static final String WORK_DIR = "/data/adb/onepps";
-    public static final String PAYLOAD_STAMP = "124_r5";
+    public static final String PAYLOAD_STAMP = "125_r6";
     public static final String DAEMON_SOCKET = "onepps_ctl";
     public static final int ERR_ROOT_DENIED = -13;
     public static final int ERR_CHANNEL_UNAVAILABLE = -14;

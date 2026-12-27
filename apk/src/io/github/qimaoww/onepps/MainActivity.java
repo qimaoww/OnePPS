@@ -208,7 +208,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private boolean updateChecking = false;
     private boolean startupUpdatePrompted = false;
     private UpdateChecker.CheckResult availableUpdate = null;
-    private String appVersionName = "1.2.4";
+    private String appVersionName = "1.2.5";
     private BroadcastReceiver oplusBatteryReceiver = null;
     private boolean userTouchedWatt = false;
     private boolean isResumed = false;
@@ -2014,7 +2014,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 return pi.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "1.2.4";
+        return "1.2.5";
     }
 
     private void renderUpdateState() {
@@ -2638,11 +2638,14 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     static String formatProtocolLabelPublic(Map<String, String> d, boolean charging) {
         boolean plugged = charging || "1".equals(d.get("usb_online")) || "1".equals(d.get("wireless_online"));
         boolean wireless = "1".equals(d.get("wireless_online"));
-        int fast = parseIntOr(d.get("usb_fast_chg_type"), 0);
-        if (fast <= 0) fast = parseIntOr(d.get("fast_charge"), 0);
+        int fast = parseIntOr(d.get("usb_fast_chg_type"), -1);
+        if (fast < 0) {
+            int fc = parseIntOr(d.get("fast_charge"), -1);
+            if (fc >= 2) fast = fc;
+        }
         return OplusProtocolHelper.resolveProtocol(
                 Build.VERSION.SDK_INT, charging, plugged, wireless,
-                -1, fast, parseIntOr(d.get("ppschg_ing"), 0),
+                -1, fast, parseIntOr(d.get("ppschg_ing"), -1),
                 parseIntOr(d.get("vooc_active"), 0), d.get("usb_proto"));
     }
 

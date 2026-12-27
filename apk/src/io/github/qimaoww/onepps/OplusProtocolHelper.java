@@ -307,11 +307,13 @@ public final class OplusProtocolHelper {
             if (ppsPwr > 0 && ppsPwr <= 300) negotiatedW = ppsPwr;
         }
 
-        int sysfsPps = parseIntOr(d.get("ppschg_ing"), 0);
-        int ppsMode = sysfsPps > 0 ? sysfsPps : broadcastPps;
-        int usbFastChgType = parseIntOr(d.get("usb_fast_chg_type"), 0);
-        if (usbFastChgType <= 0) {
-            usbFastChgType = parseIntOr(d.get("fast_charge"), 0);
+        int sysfsPps = parseIntOr(d.get("ppschg_ing"), -1);
+        int ppsMode = (sysfsPps >= 0) ? sysfsPps : broadcastPps;
+        int usbFastChgType = parseIntOr(d.get("usb_fast_chg_type"), -1);
+        if (usbFastChgType < 0) {
+            // /sys/class/oplus_chg/battery/fast_charge is boolean (0/1), never treat 0/1 as enum 0/VOOC
+            int fc = parseIntOr(d.get("fast_charge"), -1);
+            if (fc >= 2) usbFastChgType = fc;
         }
         int voocActive = parseIntOr(d.get("vooc_active"), 0);
         String rawUsbProto = d.get("usb_proto");
@@ -340,15 +342,25 @@ public final class OplusProtocolHelper {
     }
 
     /**
-     * Pure deterministic protocol resolver modeled directly after LuckyTool's
-     * BatteryControllerUtils (getTechnologyName / getTechnologyNameOld) + OPlus sysfs.
+     * Pure deterministic protocol resolver combining authoritative OPlus kernel sysfs
+     * nodes with LuckyTool's ColorOS ADDITIONAL_BATTERY_CHANGED fallback.
+     *
+     * Priority:
+     * 1. Real-time kernel sysfs (ppschg_ing 1..4, usb/fast_chg_type 1..6, voocchg_ing).
+     *    When usb/fast_chg_type is readable and explicitly 0 (no fast charge active),
+     *    a stale/shared chargertechnology=3 broadcast must NEVER mislabel PPS/PD/5V
+     *    fallback charging as SUPERVOOC.
+     * 2. Wireless supply / generic USB power_supply usb_type.
+     * 3. LuckyTool ColorOS 14+ & legacy ADDITIONAL_BATTERY_CHANGED fallback (when
+     *    OPlus kernel sysfs fast_chg_type is unavailable).
      *
      * @param sdkInt          Android API level (>=34 uses ColorOS 14+ technology table)
      * @param charging        true when actively charging
      * @param pluggedOnline   true when USB/AC/wireless supply is connected
      * @param wireless        true when wireless supply is active
      * @param tech            ADDITIONAL_BATTERY_CHANGED "chargertechnology" (-1 if unavailable)
-     * @param usbFastChgType  /sys/class/oplus_chg/usb/fast_chg_type (1=VOOC,2=SVOOC,3=PD,4=QC,5=PPS,6=UFCS)
+     * @param usbFastChgType  /sys/class/oplus_chg/usb/fast_chg_type (-1=unavailable, 0=none,
+     *                        1=VOOC, 2=SVOOC, 3=PD, 4=QC, 5=PPS, 6=UFCS)
      * @param ppsMode         ppschg_ing / pps_chg_mode (1=私有PPS,2=公有PPS,3=公有UFCS,4=私有UFCS)
      * @param voocActive      /sys/class/oplus_chg/battery/voocchg_ing (1 when VOOC/SVOOC active)
      * @param rawUsbProto     /sys/class/power_supply/usb/usb_type active bracket or real_type/type
@@ -360,54 +372,15 @@ public final class OplusProtocolHelper {
             return "未连接";
         }
 
-        // 1. LuckyTool ColorOS 14+ (Android 14 / API 34+) technology enum mapping
-        if (sdkInt >= 34 && tech > 0) {
-            if (tech == 1) {
-                if (usbFastChgType == 3) return "PD";
-                if (usbFastChgType == 4) return "QC";
-            } else if (tech == 2) {
-                return wireless ? "AirVOOC" : "VOOC";
-            } else if (tech == 3) {
-                if (usbFastChgType == 5) {
-                    return mapPpsModeOrDefault(ppsMode, "PPS");
-                }
-                if (usbFastChgType == 6) {
-                    return mapUfcsModeOrDefault(ppsMode, "UFCS");
-                }
-                String ppsOrUfcs = mapPpsOrUfcsStrict(ppsMode);
-                if (ppsOrUfcs != null) return ppsOrUfcs;
-                return wireless ? "AirVOOC" : "SUPERVOOC";
-            }
-        }
-
-        // 2. LuckyTool Legacy ColorOS 12-13 (Android <= 13) technology enum mapping
-        if (sdkInt < 34 && tech >= 0) {
-            switch (tech) {
-                case 0: {
-                    String ppsOrUfcs = mapPpsOrUfcsStrict(ppsMode);
-                    if (ppsOrUfcs != null) return ppsOrUfcs;
-                    break;
-                }
-                case 1:  return wireless ? "AirVOOC" : "VOOC";
-                case 2:  return wireless ? "AirVOOC" : "SUPERVOOC";
-                case 20: return wireless ? "AirVOOC" : "SUPERVOOC 2.0";
-                case 25: return wireless ? "AirVOOC" : "VOOC Beta Pro";
-                case 30: return wireless ? "AirVOOC" : "SUPERVOOC";
-                case 3:  return "PD";
-                case 4:  return "QC";
-                case 5:  return mapPpsModeOrDefault(ppsMode, "PPS");
-                case 6:  return mapUfcsModeOrDefault(ppsMode, "UFCS");
-                default: break;
-            }
-        }
-
-        // 3. OPlus kernel sysfs direct mapping (works even without broadcast)
+        // 1. Authoritative real-time OPlus kernel sysfs (ppschg_ing & usb/fast_chg_type)
         String ppsOrUfcs = mapPpsOrUfcsStrict(ppsMode);
-        if (ppsOrUfcs != null) return ppsOrUfcs;
+        if (ppsOrUfcs != null) {
+            return ppsOrUfcs;
+        }
 
         switch (usbFastChgType) {
-            case 5: return "PPS";
-            case 6: return "UFCS";
+            case 5: return mapPpsModeOrDefault(ppsMode, "PPS");
+            case 6: return mapUfcsModeOrDefault(ppsMode, "UFCS");
             case 2: return wireless ? "AirVOOC" : "SUPERVOOC";
             case 1: return wireless ? "AirVOOC" : "VOOC";
             case 3: return "PD";
@@ -416,28 +389,75 @@ public final class OplusProtocolHelper {
         }
 
         if (voocActive == 1) {
-            return wireless ? "AirVOOC" : "VOOC";
+            if (wireless) return "AirVOOC";
+            return (sdkInt >= 34 && tech == 3) ? "SUPERVOOC" : "VOOC";
         }
         if (wireless) {
+            if (sdkInt >= 34 && (tech == 2 || tech == 3)) return "AirVOOC";
             return "无线充电";
         }
 
-        // 4. Generic USB power_supply type fallback
-        if (rawUsbProto != null && !rawUsbProto.isEmpty() && !"Unknown".equalsIgnoreCase(rawUsbProto)) {
-            String u = rawUsbProto.trim().toUpperCase(Locale.US);
-            if ("PD_PPS".equals(u) || "PPS".equals(u)) return "PPS";
-            if ("UFCS".equals(u)) return "UFCS";
-            if (u.contains("SUPERVOOC") || "SVOOC".equals(u)) return "SUPERVOOC";
-            if ("VOOC".equals(u)) return "VOOC";
-            if ("PD".equals(u) || "PD_DRP".equals(u) || "USB_PD".equals(u)) return "PD";
-            if (u.startsWith("QC") || u.startsWith("HVDCP")) return "QC";
-            if ("DCP".equals(u)) return "DCP";
-            if ("CDP".equals(u)) return "CDP";
-            if ("SDP".equals(u)) return "USB";
-            return rawUsbProto.trim();
+        // 2. Generic USB power_supply usb_type (authoritative for PD_PPS / PD / QC / UFCS / VOOC)
+        String usbProtoMapped = mapRawUsbProto(rawUsbProto);
+        boolean sysfsExplicitNone = (usbFastChgType == 0);
+        if (usbProtoMapped != null) {
+            boolean isGenericSlow = "DCP".equals(usbProtoMapped)
+                    || "CDP".equals(usbProtoMapped)
+                    || "USB".equals(usbProtoMapped);
+            if (!isGenericSlow || sysfsExplicitNone) {
+                return usbProtoMapped;
+            }
+        }
+
+        // 3. LuckyTool ColorOS broadcast fallback ONLY when OPlus sysfs fast_chg_type is unavailable
+        if (!sysfsExplicitNone) {
+            if (sdkInt >= 34 && tech > 0) {
+                if (tech == 1) {
+                    if (usbFastChgType == 3) return "PD";
+                    if (usbFastChgType == 4) return "QC";
+                } else if (tech == 2) {
+                    return "VOOC";
+                } else if (tech == 3) {
+                    return "SUPERVOOC";
+                }
+            } else if (sdkInt < 34 && tech >= 0) {
+                switch (tech) {
+                    case 1:  return "VOOC";
+                    case 2:  return "SUPERVOOC";
+                    case 20: return "SUPERVOOC 2.0";
+                    case 25: return "VOOC Beta Pro";
+                    case 30: return "SUPERVOOC";
+                    case 3:  return "PD";
+                    case 4:  return "QC";
+                    case 5:  return mapPpsModeOrDefault(ppsMode, "PPS");
+                    case 6:  return mapUfcsModeOrDefault(ppsMode, "UFCS");
+                    default: break;
+                }
+            }
+        }
+
+        if (usbProtoMapped != null) {
+            return usbProtoMapped;
         }
 
         return charging ? "普通充电" : "已连接";
+    }
+
+    private static String mapRawUsbProto(String rawUsbProto) {
+        if (rawUsbProto == null) return null;
+        String trimmed = rawUsbProto.trim();
+        if (trimmed.isEmpty() || "Unknown".equalsIgnoreCase(trimmed)) return null;
+        String u = trimmed.toUpperCase(Locale.US);
+        if ("PD_PPS".equals(u) || "PPS".equals(u)) return "PPS";
+        if ("UFCS".equals(u)) return "UFCS";
+        if (u.contains("SUPERVOOC") || "SVOOC".equals(u)) return "SUPERVOOC";
+        if ("VOOC".equals(u)) return "VOOC";
+        if ("PD".equals(u) || "PD_DRP".equals(u) || "USB_PD".equals(u)) return "PD";
+        if (u.startsWith("QC") || u.startsWith("HVDCP")) return "QC";
+        if ("DCP".equals(u)) return "DCP";
+        if ("CDP".equals(u)) return "CDP";
+        if ("SDP".equals(u)) return "USB";
+        return trimmed;
     }
 
     private static String mapPpsModeOrDefault(int ppsMode, String def) {
