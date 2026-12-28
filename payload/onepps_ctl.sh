@@ -205,6 +205,51 @@ emit_common_telemetry() {
   _fast_chg="$_usb_fast_chg"
   [ -z "$_fast_chg" ] && _fast_chg="$(read_node "$_oplus/fast_charge")"
   _soh="$(read_node "$_oplus/battery_soh")"
+  _cycle="$(read_node "$_oplus/battery_cc")"
+  [ -z "$_cycle" ] && _cycle="$(read_node "$_bat/cycle_count")"
+  _fcc="$(read_node "$_oplus/battery_fcc")"
+  if [ -z "$_fcc" ]; then
+    _cf="$(read_node "$_bat/charge_full")"
+    case "$_cf" in ''|*[!0-9]*) ;; *) [ "$_cf" -gt 50000 ] && _fcc="$((_cf / 1000))" || _fcc="$_cf" ;; esac
+  fi
+  _design="$(read_node "$_oplus/design_capacity")"
+  if [ -z "$_design" ]; then
+    _cfd="$(read_node "$_bat/charge_full_design")"
+    case "$_cfd" in ''|*[!0-9]*) ;; *) [ "$_cfd" -gt 50000 ] && _design="$((_cfd / 1000))" || _design="$_cfd" ;; esac
+  fi
+  _rm="$(read_node "$_oplus/battery_rm")"
+  if [ -z "$_rm" ]; then
+    _ccnt="$(read_node "$_bat/charge_counter")"
+    case "$_ccnt" in ''|*[!0-9]*) ;; *) [ "$_ccnt" -gt 50000 ] && _rm="$((_ccnt / 1000))" || _rm="$_ccnt" ;; esac
+  fi
+  _btype="$(read_node "$_oplus/battery_type")"
+  _bhealth="$(read_node "$_bat/health")"
+  _shell_t=""
+  _qmax=""
+  if [ -r "$_oplus/battery_log_head" ] && [ -r "$_oplus/battery_log_content" ]; then
+    _bl_h="$(read_node "$_oplus/battery_log_head")"
+    _bl_c="$(read_node "$_oplus/battery_log_content")"
+    if [ -n "$_bl_h" ] && [ -n "$_bl_c" ]; then
+      _bl_parsed="$(awk -F, -v h="$_bl_h" -v c="$_bl_c" 'BEGIN {
+        nh = split(h, ha, ","); nc = split(c, ca, ",");
+        st = ""; qm = "";
+        for (i = 1; i <= nh && i <= nc; i++) {
+          if (ha[i] == "shell_temp") st = ca[i];
+          else if (ha[i] == "batt_qmax") qm = ca[i];
+        }
+        printf "%s:%s\n", st, qm;
+      }' 2>/dev/null || true)"
+      case "$_bl_parsed" in
+        *:*)
+          _shell_t="${_bl_parsed%%:*}"
+          _qmax="${_bl_parsed#*:}"
+          ;;
+      esac
+      case "$_shell_t" in ''|*[!0-9-]*) _shell_t="" ;; esac
+      case "$_qmax" in ''|*[!0-9]*) _qmax="" ;; esac
+    fi
+  fi
+  _pps_ht="$(read_node /sys/module/pjx110_pps_runtime/parameters/pps_high_temp_now)"
 
   kv model "$_model"
   kv device "$_dev"
@@ -216,6 +261,7 @@ emit_common_telemetry() {
   kv soc "$_soc"
   kv chg_status "$_chg_st"
   kv temp_x10 "$_temp"
+  kv shell_temp_x10 "$_shell_t"
   kv batt_v "$_batt_v"
   kv cell1_v "$_cell1"
   kv cell2_v "$_cell2"
@@ -231,6 +277,117 @@ emit_common_telemetry() {
   kv usb_fast_chg_type "$_usb_fast_chg"
   kv fast_charge "$_fast_chg"
   kv soh "$_soh"
+  kv batt_cycle "$_cycle"
+  kv batt_fcc_mah "$_fcc"
+  kv batt_design_mah "$_design"
+  kv batt_rm_mah "$_rm"
+  kv batt_qmax_mah "$_qmax"
+  kv batt_type "$_btype"
+  kv batt_health "$_bhealth"
+  kv pps_high_temp_now "$_pps_ht"
+  _bg_xml="/data/user_de/0/com.oplus.battery/shared_prefs/power_settings_is_changed.xml"
+  _bg_raw="$(cat "$_bg_xml" 2>/dev/null || true)"
+  if [ -n "$_bg_raw" ]; then
+    if printf '%s\n' "$_bg_raw" | grep -Fq 'name="io.github.qimaoww.oneppsbackground" value="true"'; then
+      kv coloros_bg_allow 1
+    else
+      kv coloros_bg_allow 0
+    fi
+  fi
+}
+
+diag_dump_sysfs_nodes() {
+  _dir="$1"; _prefix="$2"; shift 2
+  [ -d "$_dir" ] || return 0
+  for _n in "$@"; do
+    _p="$_dir/$_n"
+    if [ -f "$_p" ] && [ -r "$_p" ]; then
+      _v="$(head -n 1 "$_p" 2>/dev/null | tr -d '\r\n')"
+      [ -n "$_v" ] && printf '%s/%s=%s\n' "$_prefix" "$_n" "$_v"
+    fi
+  done
+}
+
+emit_common_diag_sections() {
+  _src="$1"
+  _ota="$(getprop ro.build.version.ota)"
+  [ -z "$_ota" ] && _ota="$(getprop ro.oplus.version.ota)"
+
+  echo "=== DIAG_META ==="
+  kv diag_schema 1
+  kv diag_source "$_src"
+  kv diag_time "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+  kv uptime "$(read_node /proc/uptime)"
+  kv uname "$(uname -a 2>/dev/null)"
+  kv model "$(getprop ro.product.model)"
+  kv device "$(getprop ro.product.device)"
+  kv build_display "$(getprop ro.build.display.id)"
+  kv ota_ver "$_ota"
+  kv android_rel "$(getprop ro.build.version.release)"
+  kv sdk "$(getprop ro.build.version.sdk)"
+  kv slot_suffix "$(getprop ro.boot.slot_suffix)"
+  kv fingerprint "$(getprop ro.build.fingerprint)"
+  kv safemode "$(getprop persist.sys.safemode)/$(getprop ro.sys.safemode)"
+  kv boot_completed "$(getprop sys.boot_completed)"
+  _app_uid="$(awk '$1=="io.github.qimaoww.onepps"{print $2; exit}' /data/system/packages.list 2>/dev/null)"
+  if [ -n "$_app_uid" ]; then
+    kv app_uid "$_app_uid"
+    kv app_cgroup_freeze "$(read_node "/sys/fs/cgroup/apps/uid_${_app_uid}/cgroup.freeze")"
+  fi
+  _bg_xml="/data/user_de/0/com.oplus.battery/shared_prefs/power_settings_is_changed.xml"
+  _bg_raw="$(cat "$_bg_xml" 2>/dev/null || true)"
+  if [ -n "$_bg_raw" ]; then
+    if printf '%s\n' "$_bg_raw" | grep -Fq 'name="io.github.qimaoww.oneppsbackground" value="true"'; then
+      kv coloros_bg_allow 1
+    else
+      kv coloros_bg_allow 0
+    fi
+  fi
+
+  echo ""
+  echo "=== DIAG_VOTABLES ==="
+  if [ -d /proc/oplus-votable ]; then
+    for _vd in /proc/oplus-votable/*; do
+      [ -d "$_vd" ] || continue
+      _vn="${_vd##*/}"
+      if [ -r "$_vd/status" ]; then
+        _st="$(head -n 40 "$_vd/status" 2>/dev/null | tr -d '\r')"
+        if [ -n "$_st" ]; then
+          printf '[%s]\n%s\n' "$_vn" "$_st"
+        fi
+      fi
+      case "$_vn" in
+        COOL_DOWN|UFCS_DISABLE|PPS_CURR|PPS_DISABLE)
+          _fa="$(read_node "$_vd/force_active")"
+          _fv="$(read_node "$_vd/force_val")"
+          [ -n "$_fa$_fv" ] && printf '%s.force: active=%s val=%s\n' "$_vn" "$_fa" "$_fv"
+          ;;
+      esac
+    done
+  else
+    echo "votable_dir=missing"
+  fi
+
+  echo ""
+  echo "=== DIAG_POWER_SYSFS ==="
+  for _psn in battery bms usb usb_port ac mains usb-main wireless; do
+    diag_dump_sysfs_nodes "/sys/class/power_supply/$_psn" "ps/$_psn" \
+      status capacity capacity_level temp voltage_now voltage_min voltage_max voltage_ocv \
+      voltage_cell1 voltage_cell2 current_now current_avg current_max charge_now charge_full \
+      charge_full_design cycle_count health present online type real_type usb_type model_name \
+      input_current_limit constant_charge_current constant_charge_voltage charge_type
+  done
+  diag_dump_sysfs_nodes /sys/class/oplus_chg/battery oplus/battery \
+    battery_soh battery_fcc battery_cc battery_rm battery_notify_code fast_charge \
+    fastchg_to_normal fastchg_to_warm ppschg_ing ppschg_power ppschg_type voocchg_ing \
+    mmi_charging_enable cool_down ui_soc soc smooth_soc battery_temp shell_temp sub_temp \
+    voltage_cell1 voltage_cell2 batt_vbus em_mode charge_technology charge_timeout \
+    bcc_current smart_charging_screenoff
+  diag_dump_sysfs_nodes /sys/class/oplus_chg/usb oplus/usb \
+    fast_chg_type otg_online usb_status typec_cc_orientation water_detected connector_temp \
+    usb_temp1 usb_temp2 pd_svooc pps_max_watt adapter_id real_type usb_type
+  diag_dump_sysfs_nodes /sys/class/oplus_chg/common oplus/common \
+    cool_down cpa_current_type cpa_supported_type parallel_chg_mos_status smart_charging_screenoff
 }
 
 # ---- OPD2407 Adapter Wrapper ----
@@ -307,6 +464,20 @@ handle_opd2407() {
       fi
       ;;
     logs)         /system/bin/sh "$_ctl" logs ;;
+    diag)
+      emit_common_diag_sections opd2407_ctl
+      /system/bin/sh "$_ctl" diag_ext 2>/dev/null || /system/bin/sh "$_ctl" diag 2>/dev/null || {
+        echo ""
+        echo "=== DIAG_KERNEL_DRIVER ==="
+        grep -Ei '^(opd2407_pps_cpa|oplus_chg|oplus_pps|oplus_ufcs|oplus_vooc|oplus_cpa)' /proc/modules 2>/dev/null || echo "none"
+        echo ""
+        echo "=== DIAG_DMESG ==="
+        dmesg 2>/dev/null | tail -n 8000 | grep -E 'opd2407_pps_cpa|OPLUS_CHG\[(PPS|CPA|UFCS|VOOC|ADSP|CHG_WIRED|MMS_WIRED|BATT|GAUGE)\]|COOL_DOWN|UFCS_DISABLE' | grep -Fv 'oplus_chg_8350_reg_dump' | tail -n 300
+        echo ""
+        echo "=== DIAG_RUNTIME_LOG ==="
+        [ -r /data/adb/opd2407_pps/runtime.log ] && tail -n 120 /data/adb/opd2407_pps/runtime.log 2>/dev/null
+      }
+      ;;
     *)            echo "OPD2407 不支持的操作: $_act" >&2; exit 22 ;;
   esac
 }
@@ -330,6 +501,10 @@ handle_pjx110() {
     set_ufcs)      /system/bin/sh "$_pctl" set_ufcs "$_arg1" "${_arg2:-0}" ;;
     boot_run)      /system/bin/sh "$_pctl" boot_run ;;
     logs)          /system/bin/sh "$_pctl" logs ;;
+    diag)
+      emit_common_diag_sections pjx110_ctl
+      /system/bin/sh "$_pctl" diag_ext
+      ;;
     dtbo_status)   /system/bin/sh "$_pctl" dtbo_status ;;
     dtbo_mode)     /system/bin/sh "$_pctl" dtbo_mode "$_arg1" ;;
     dtbo_apply)    /system/bin/sh "$_pctl" dtbo_apply "$_arg1" ;;
@@ -398,6 +573,23 @@ handle_generic() {
       echo "=== OnePPS 通用监测日志 ==="
       echo "model=$(getprop ro.product.model) device=$(getprop ro.product.device) kernel=$(uname -r)"
       dmesg 2>/dev/null | grep -Ei 'OPLUS_CHG\[(CPA|PPS|UFCS)\]|ppschg|oplus_cpa' | tail -n 30
+      ;;
+    diag)
+      emit_common_diag_sections generic_ctl
+      echo ""
+      echo "=== DIAG_KERNEL_DRIVER ==="
+      grep -Ei '^(oplus_chg|oplus_pps|oplus_ufcs|oplus_vooc|oplus_cpa|pjx110|opd2407)' /proc/modules 2>/dev/null || echo "none"
+      kv apk_payload_stamp "$(read_node "$SHARED_ONEPPS_DIR/.apk_ver")"
+      if [ -f "$GENERIC_UFCS_CFG" ]; then
+        echo "--- generic_ufcs_conf ---"
+        cat "$GENERIC_UFCS_CFG" 2>/dev/null | tr -d '\r'
+      fi
+      echo ""
+      echo "=== DIAG_DMESG ==="
+      dmesg 2>/dev/null | tail -n 8000 | grep -E 'OPLUS_CHG\[(PPS|CPA|UFCS|VOOC|ADSP|CHG_WIRED|MMS_WIRED|BATT|GAUGE)\]|oplus_third_pps|ppschg|COOL_DOWN|UFCS_DISABLE' | grep -Fv 'oplus_chg_8350_reg_dump' | tail -n 260
+      echo ""
+      echo "=== DIAG_RUNTIME_LOG ==="
+      echo "(generic monitoring mode: no dedicated runtime log)"
       ;;
     *)
       echo "当前机型暂不支持动态 PPS 写入操作（仅支持实时监测与 UFCS 控制）" >&2

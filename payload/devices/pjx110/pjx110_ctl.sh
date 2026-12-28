@@ -17,9 +17,9 @@ ZF_WATCH_LOCK="/dev/.onepps_boot_watch.lock"
 
 ZF_KO="$DEV_DIR/pjx110_pps_runtime.ko"
 ZF_PROFILES="$DEV_DIR/zeroflash_profiles.tsv"
-ZF_EXPECTED_KO_SHA="2d6cdf9daa8b2bfb2b9993de662a6b256331d9a08f5a03cf35b67d92c3f95766"
+ZF_EXPECTED_KO_SHA="df1f06371abf0d8901296caa360f2b2a72223380ab3b85e1b1ee2f41ecaeb3d7"
 ZF_EXPECTED_PROFILES_SHA="7b04bf659ffe910a3d0ce5861fef40c3a17e162902d84f53614acfa4c33823de"
-ZF_EXPECTED_KO_REV="7"
+ZF_EXPECTED_KO_REV="8"
 
 ZF_MOD_PARAMS="/sys/module/pjx110_pps_runtime/parameters"
 ZF_DT_PPS="/sys/firmware/devicetree/base/soc/oplus,pps_charge"
@@ -889,6 +889,102 @@ cmd_logs() {
   fi
 }
 
+diag_dump_file() {
+  _label="$1"; _path="$2"; _max="${3:-80}"
+  if [ -f "$_path" ] && [ -r "$_path" ]; then
+    printf -- '--- %s (%s) ---\n' "$_label" "$_path"
+    tail -n "$_max" "$_path" 2>/dev/null | tr -d '\r'
+  else
+    printf -- '--- %s (%s): missing ---\n' "$_label" "$_path"
+  fi
+}
+
+cmd_diag_ext() {
+  echo ""
+  echo "=== DIAG_KERNEL_DRIVER ==="
+  echo "--- loaded_modules ---"
+  grep -Ei '^(pjx110_pps_runtime|opd2407_pps_cpa|oplus_chg|oplus_pps|oplus_ufcs|oplus_vooc|oplus_cpa)' /proc/modules 2>/dev/null || echo "none"
+
+  echo "--- pjx110_pps_runtime_params ---"
+  if [ -d "$ZF_MOD_PARAMS" ]; then
+    for _pf in "$ZF_MOD_PARAMS"/*; do
+      [ -r "$_pf" ] || continue
+      printf '%s=%s\n' "${_pf##*/}" "$(head -n 1 "$_pf" 2>/dev/null | tr -d '\r\n')"
+    done
+  else
+    echo "module_not_loaded=1"
+  fi
+
+  echo "--- integrity_and_symbols ---"
+  if zf_dtbo_has_pps; then
+    kv dt_pps_node_exists 1
+  else
+    kv dt_pps_node_exists 0
+  fi
+
+  _drv="$(zf_driver_path 2>/dev/null || true)"
+  if [ -n "$_drv" ]; then
+    _drv_sha="$(hash_file "$_drv" 2>/dev/null || echo err)"
+    _drv_sz="$(wc -c < "$_drv" 2>/dev/null | tr -d ' ')"
+    kv oplus_chg_v2_path "$_drv"
+    kv oplus_chg_v2_size "$_drv_sz"
+    kv oplus_chg_v2_sha256 "$_drv_sha"
+    if [ -f "$ZF_PROFILES" ]; then
+      _mrow="$(grep "^${_drv_sha}|" "$ZF_PROFILES" 2>/dev/null | head -n 1 | cut -d'|' -f2-4)"
+      kv oplus_chg_v2_profile_match "${_mrow:-UNMATCHED}"
+    fi
+  else
+    kv oplus_chg_v2_path missing
+  fi
+
+  kv ksu_ko_sha256 "$([ -f "$KSU_MOD_DIR/ko/pjx110_pps_runtime.ko" ] && hash_file "$KSU_MOD_DIR/ko/pjx110_pps_runtime.ko" || echo missing)"
+  kv ksu_profiles_sha256 "$([ -f "$KSU_MOD_DIR/ko/zeroflash_profiles.tsv" ] && hash_file "$KSU_MOD_DIR/ko/zeroflash_profiles.tsv" || echo missing)"
+  kv apk_ko_sha256 "$([ -f "$ZF_KO" ] && hash_file "$ZF_KO" || echo missing)"
+  kv apk_profiles_sha256 "$([ -f "$ZF_PROFILES" ] && hash_file "$ZF_PROFILES" || echo missing)"
+  kv apk_payload_stamp "$(read_node /data/adb/onepps/.apk_ver)"
+  kv ksu_mod_disable "$([ -f "$KSU_MOD_DIR/disable" ] && echo 1 || echo 0)"
+  kv ksu_mod_remove "$([ -f "$KSU_MOD_DIR/remove" ] && echo 1 || echo 0)"
+  kv service_hook_exists "$([ -f "$SERVICE_HOOK" ] && echo 1 || echo 0)"
+  kv ctld_running "$(ps -A 2>/dev/null | grep '[o]nepps_ctld' | head -n 2 | awk '{print $2 ":" $NF}' | tr '\n' ' ')"
+
+  if [ ! -r "$ZF_MOD_PARAMS/ko_rev" ] && [ -r /proc/kallsyms ] && [ "$(read_node /proc/sys/kernel/kptr_restrict)" != "2" ]; then
+    _ks="$(grep -F -e pjx110_boost_set -e apply_boost_state /proc/kallsyms 2>/dev/null | head -n 4)"
+    _a="$(printf '%s\n' "$_ks" | awk '$3=="pjx110_boost_set"{print $1; exit}')"
+    _b="$(printf '%s\n' "$_ks" | awk '$3=="apply_boost_state"{print $1; exit}')"
+    if [ -n "$_a" ] && [ -n "$_b" ]; then
+      if [ "$_a" = "0000000000000000" ] || [ "$_b" = "0000000000000000" ]; then
+        kv kallsyms_boost_delta present_masked
+      else
+        kv kallsyms_boost_delta "$(printf '0x%x' "$((0x$_b - 0x$_a))")"
+      fi
+    else
+      kv kallsyms_boost_delta none
+    fi
+  fi
+
+  diag_dump_file "ksu_module_prop" "$KSU_MOD_DIR/module.prop" 20
+  diag_dump_file "zeroflash_conf" "$ZF_CONFIG" 20
+  diag_dump_file "ufcs_conf" "$UFCS_CONFIG" 20
+  diag_dump_file "zeroflash_fuse" "$ZF_FUSE" 20
+  diag_dump_file "zeroflash_pending" "$ZF_PENDING" 20
+  diag_dump_file "boot_deferred" "$ZF_DEFERRED" 20
+
+  echo ""
+  echo "=== DIAG_DMESG ==="
+  _dm="$(dmesg 2>/dev/null | tail -n 8000 | grep -E 'PJX110_PPS_RUNTIME|opd2407_pps_cpa|OPLUS_CHG\[(PPS|CPA|UFCS|VOOC|ADSP|sc8517|VIRTUAL_CP|CHG_WIRED|MMS_WIRED|BATT|GAUGE|WLS|COMMON)\]|oplus_third_pps|cp not work|pdo set|pps config|voltage_cell|PPS_BOOST_VOTER|HIDL_VOTER|LED_ON_VOTER|COOL_DOWN|UFCS_DISABLE' | grep -Fv 'oplus_chg_8350_reg_dump' | tail -n 300)"
+  if [ -n "$_dm" ]; then
+    printf '%s\n' "$_dm"
+  else
+    echo "(no targeted charging/driver dmesg lines)"
+    dmesg 2>/dev/null | tail -n 4000 | grep -E 'oplus_chg|pps|ufcs|vooc|typec|tcpc|pd_engine' | grep -Fv 'oplus_chg_8350_reg_dump' | tail -n 60
+  fi
+
+  echo ""
+  echo "=== DIAG_RUNTIME_LOG ==="
+  diag_dump_file "onepps_runtime_log" "$LOG_FILE" 120
+  diag_dump_file "zeroflash_log" "$STATE_DIR/zeroflash.log" 80
+}
+
 cmd_dtbo_require() {
   if ! ksu_module_active || [ ! -f "$KSU_MOD_DIR/bin/dtbo_state.sh" ]; then
     echo "DTBO 模式仅在刷入 PJX110-PPS-KSU 模块联动时可用" >&2
@@ -972,6 +1068,7 @@ case "${1:-status}" in
   boot_run)      cmd_boot_run ;;
   boot_watch)    cmd_boot_watch ;;
   logs)          cmd_logs ;;
+  diag_ext)      cmd_diag_ext ;;
   dtbo_status)   cmd_dtbo_status ;;
   dtbo_mode)     cmd_dtbo_mode "$2" ;;
   dtbo_apply)    cmd_dtbo_apply "$2" ;;

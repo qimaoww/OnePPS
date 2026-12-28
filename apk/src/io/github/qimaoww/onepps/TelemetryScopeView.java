@@ -106,7 +106,7 @@ public final class TelemetryScopeView extends LinearLayout {
         bar.addView(statsText, stLp);
 
         detailBtn = new TextView(ctx);
-        detailBtn.setText("详情›");
+        detailBtn.setText("电池详情›");
         detailBtn.setTextColor(Color.parseColor("#A4FFDA"));
         detailBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         detailBtn.setTypeface(Typeface.DEFAULT_BOLD);

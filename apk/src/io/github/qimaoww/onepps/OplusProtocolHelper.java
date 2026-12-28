@@ -127,6 +127,88 @@ public final class OplusProtocolHelper {
         }
     }
 
+    public static final class BroadcastSnapshot {
+        public final int androidStatus;
+        public final int androidPlugged;
+        public final int androidLevel;
+        public final int androidScale;
+        public final int androidVoltageMv;
+        public final int androidTempX10;
+        public final int androidHealth;
+        public final boolean androidPresent;
+        public final String androidTech;
+        public final int oplusTech;
+        public final int oplusChargeWattage;
+        public final int oplusPpsMode;
+        public final int oplusCpaWattage;
+        public final long oplusAgeMs;
+
+        BroadcastSnapshot(int androidStatus, int androidPlugged, int androidLevel, int androidScale,
+                          int androidVoltageMv, int androidTempX10, int androidHealth, boolean androidPresent,
+                          String androidTech, int oplusTech, int oplusChargeWattage,
+                          int oplusPpsMode, int oplusCpaWattage, long oplusAgeMs) {
+            this.androidStatus = androidStatus;
+            this.androidPlugged = androidPlugged;
+            this.androidLevel = androidLevel;
+            this.androidScale = androidScale;
+            this.androidVoltageMv = androidVoltageMv;
+            this.androidTempX10 = androidTempX10;
+            this.androidHealth = androidHealth;
+            this.androidPresent = androidPresent;
+            this.androidTech = androidTech == null ? "" : androidTech;
+            this.oplusTech = oplusTech;
+            this.oplusChargeWattage = oplusChargeWattage;
+            this.oplusPpsMode = oplusPpsMode;
+            this.oplusCpaWattage = oplusCpaWattage;
+            this.oplusAgeMs = oplusAgeMs;
+        }
+
+        public String toDiagText() {
+            StringBuilder sb = new StringBuilder();
+            sb.append("android.status=").append(androidStatus).append('\n');
+            sb.append("android.plugged=").append(androidPlugged).append('\n');
+            sb.append("android.level=").append(androidLevel).append('/').append(androidScale).append('\n');
+            sb.append("android.voltage_mv=").append(androidVoltageMv).append('\n');
+            sb.append("android.temp_x10=").append(androidTempX10).append('\n');
+            sb.append("android.health=").append(androidHealth).append('\n');
+            sb.append("android.present=").append(androidPresent ? "1" : "0").append('\n');
+            sb.append("android.technology=").append(androidTech).append('\n');
+            sb.append("oplus.chargertechnology=").append(oplusTech).append('\n');
+            sb.append("oplus.chargewattage=").append(oplusChargeWattage).append('\n');
+            sb.append("oplus.pps_chg_mode=").append(oplusPpsMode).append('\n');
+            sb.append("oplus.cpa_charge_wattage=").append(oplusCpaWattage).append('\n');
+            sb.append("oplus.cached_age_ms=").append(oplusAgeMs).append('\n');
+            return sb.toString();
+        }
+    }
+
+    public static BroadcastSnapshot readBroadcastSnapshot(Context ctx) {
+        int status = -1, plugged = -1, level = -1, scale = 100, volt = -1, temp = -1, health = -1;
+        boolean present = false;
+        String tech = "";
+        if (ctx != null) {
+            try {
+                Intent bat = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (bat != null) {
+                    status = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                    plugged = bat.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
+                    level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                    scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                    volt = bat.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1);
+                    temp = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+                    health = bat.getIntExtra(BatteryManager.EXTRA_HEALTH, -1);
+                    present = bat.getBooleanExtra(BatteryManager.EXTRA_PRESENT, false);
+                    String t = bat.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY);
+                    if (t != null) tech = t;
+                }
+            } catch (Exception ignored) {}
+            pollStickyAdditionalIfNeeded(ctx);
+        }
+        long ageMs = cachedAtMs > 0L ? Math.max(0L, System.currentTimeMillis() - cachedAtMs) : -1L;
+        return new BroadcastSnapshot(status, plugged, level, scale, volt, temp, health, present, tech,
+                cachedTech, cachedChargeWattage, cachedPpsMode, cachedCpaWattage, ageMs);
+    }
+
     public static void clearCachedBroadcast() {
         cachedTech = -1;
         cachedChargeWattage = 0;

@@ -382,6 +382,15 @@ cmd_status() {
   printf 'boot_deferred=%s\n' "$BOOT_DEF"
   printf 'boot_deferred_reason=%s\n' "$BOOT_DEF_REASON"
   printf 'soh=%s\n' "$SOH"
+  _bg_xml="/data/user_de/0/com.oplus.battery/shared_prefs/power_settings_is_changed.xml"
+  _bg_raw="$(cat "$_bg_xml" 2>/dev/null || true)"
+  if [ -n "$_bg_raw" ]; then
+    if printf '%s\n' "$_bg_raw" | grep -Fq 'name="io.github.qimaoww.oneppsbackground" value="true"'; then
+      printf 'coloros_bg_allow=1\n'
+    else
+      printf 'coloros_bg_allow=0\n'
+    fi
+  fi
 }
 
 cmd_apply() {
@@ -751,6 +760,59 @@ cmd_logs() {
   fi
 }
 
+cmd_diag_ext() {
+  echo ""
+  echo "=== DIAG_KERNEL_DRIVER ==="
+  echo "--- loaded_modules ---"
+  grep -Ei '^(opd2407_pps_cpa|oplus_chg|oplus_pps|oplus_ufcs|oplus_vooc|oplus_cpa)' /proc/modules 2>/dev/null || echo "none"
+
+  echo "--- opd2407_pps_cpa_params ---"
+  if [ -d "/sys/module/${MODULE_NAME}/parameters" ]; then
+    for _pf in "/sys/module/${MODULE_NAME}/parameters"/*; do
+      [ -r "$_pf" ] || continue
+      printf '%s=%s\n' "${_pf##*/}" "$(head -n 1 "$_pf" 2>/dev/null | tr -d '\r\n')"
+    done
+  else
+    echo "module_not_loaded=1"
+  fi
+
+  echo "--- integrity_and_config ---"
+  _kver="$(uname -r)"
+  _ko="$MODDIR/ko/${_kver}/${MODULE_NAME}.ko"
+  printf 'expected_ko_path=%s\n' "$_ko"
+  if [ -f "$_ko" ] && command -v sha256sum >/dev/null 2>&1; then
+    printf 'disk_ko_sha256=%s\n' "$(sha256sum "$_ko" 2>/dev/null | awk '{print tolower($1)}')"
+  else
+    printf 'disk_ko_sha256=missing\n'
+  fi
+  printf 'apk_payload_stamp=%s\n' "$(read_node /data/adb/onepps/.apk_ver)"
+  printf 'ksu_mod_active=%s\n' "$(ksu_module_active && echo 1 || echo 0)"
+  printf 'service_hook_exists=%s\n' "$([ -f "$SERVICE_HOOK" ] && echo 1 || echo 0)"
+  for _cf in "$KSU_MOD_DIR/module.prop" "$CFG" "$KO_META_FILE" "$TRIPPED_FILE" "$PENDING_FILE" "$BOOT_DEFERRED"; do
+    if [ -f "$_cf" ] && [ -r "$_cf" ]; then
+      printf -- '--- %s ---\n' "$_cf"
+      tail -n 30 "$_cf" 2>/dev/null | tr -d '\r'
+    fi
+  done
+
+  echo ""
+  echo "=== DIAG_DMESG ==="
+  _dm="$(dmesg 2>/dev/null | tail -n 8000 | grep -E 'opd2407_pps_cpa|OPLUS_CHG\[(PPS|CPA|UFCS|VOOC|ADSP|CHG_WIRED|MMS_WIRED|BATT|GAUGE)\]|oplus_third_pps|cp not work|pdo set|pps config|HIDL_VOTER|LED_ON_VOTER|COOL_DOWN|UFCS_DISABLE' | grep -Fv 'oplus_chg_8350_reg_dump' | tail -n 300)"
+  if [ -n "$_dm" ]; then
+    printf '%s\n' "$_dm"
+  else
+    dmesg 2>/dev/null | tail -n 4000 | grep -E 'oplus_chg|pps|ufcs|vooc|typec|tcpc' | tail -n 60
+  fi
+
+  echo ""
+  echo "=== DIAG_RUNTIME_LOG ==="
+  if [ -f "$LOG" ] && [ -r "$LOG" ]; then
+    tail -n 120 "$LOG" 2>/dev/null | tr -d '\r'
+  else
+    echo "runtime_log=missing"
+  fi
+}
+
 case "$1" in
   status)       cmd_status ;;
   apply)        cmd_apply "$2" ;;
@@ -761,6 +823,7 @@ case "$1" in
   boot_run)     cmd_boot_run ;;
   boot_watch)   cmd_boot_watch ;;
   logs)         cmd_logs ;;
+  diag_ext)     cmd_diag_ext ;;
   *)
     echo "Usage: $0 {status|apply [18..55]|disable|set_boost <0|1>|dry_run|set_autoboot <0|1>|boot_run|logs}" >&2
     exit 1

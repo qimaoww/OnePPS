@@ -1,8 +1,18 @@
 package io.github.qimaoww.onepps;
 
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Color;
 
 public final class ThemePalette {
+    public static final int THEME_SYSTEM = 0;
+    public static final int THEME_LIGHT = 1;
+    public static final int THEME_DARK = 2;
+
+    private static final String PREF_UI = "onepps_ui_cfg";
+    private static final String KEY_THEME_MODE = "theme_mode";
+
     public final boolean dark;
     public final int page;
     public final int card;
@@ -14,6 +24,7 @@ public final class ThemePalette {
     public final int accent;
     public final int tint;
     public final int green;
+    public final int greenBg;
     public final int amber;
     public final int danger;
     public final int dangerBg;
@@ -43,7 +54,7 @@ public final class ThemePalette {
     private ThemePalette(
             boolean dark, int page, int card, int inset, int line,
             int ink, int muted, int blue, int accent, int tint,
-            int green, int amber, int danger, int dangerBg, int swOff, int logBg,
+            int green, int greenBg, int amber, int danger, int dangerBg, int swOff, int logBg,
             int boostBg, int boostStroke, int boostInk, int boostSwitch,
             int turboBg, int turboStroke, int turboInk, int turboAccent,
             int boostTrack
@@ -59,6 +70,7 @@ public final class ThemePalette {
         this.accent = accent;
         this.tint = tint;
         this.green = green;
+        this.greenBg = greenBg;
         this.amber = amber;
         this.danger = danger;
         this.dangerBg = dangerBg;
@@ -75,6 +87,29 @@ public final class ThemePalette {
         this.boostTrack = boostTrack;
     }
 
+    public static int getThemeMode(Context ctx) {
+        if (ctx == null) return THEME_SYSTEM;
+        SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_UI, Context.MODE_PRIVATE);
+        int m = sp.getInt(KEY_THEME_MODE, THEME_SYSTEM);
+        return (m == THEME_LIGHT || m == THEME_DARK) ? m : THEME_SYSTEM;
+    }
+
+    public static void setThemeMode(Context ctx, int mode) {
+        if (ctx == null) return;
+        int clamped = (mode == THEME_LIGHT || mode == THEME_DARK) ? mode : THEME_SYSTEM;
+        ctx.getApplicationContext().getSharedPreferences(PREF_UI, Context.MODE_PRIVATE)
+                .edit().putInt(KEY_THEME_MODE, clamped).apply();
+    }
+
+    public static boolean resolveDark(Context ctx) {
+        int m = getThemeMode(ctx);
+        if (m == THEME_LIGHT) return false;
+        if (m == THEME_DARK) return true;
+        if (ctx == null) return false;
+        int ui = ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return ui == Configuration.UI_MODE_NIGHT_YES;
+    }
+
     public static ThemePalette of(boolean dark) {
         if (dark) {
             return new ThemePalette(
@@ -89,6 +124,7 @@ public final class ThemePalette {
                     Color.parseColor("#97B7FF"), // accent
                     Color.parseColor("#202F50"), // tint
                     Color.parseColor("#87E9BC"), // green
+                    Color.parseColor("#163329"), // greenBg
                     Color.parseColor("#FFD27D"), // amber
                     Color.parseColor("#FFADA6"), // danger
                     Color.parseColor("#3A2229"), // dangerBg
@@ -117,6 +153,7 @@ public final class ThemePalette {
                 Color.parseColor("#2054D7"), // accent
                 Color.parseColor("#EAF1FF"), // tint
                 Color.parseColor("#13744E"), // green
+                Color.parseColor("#E6F6EE"), // greenBg
                 Color.parseColor("#94641F"), // amber
                 Color.parseColor("#B13831"), // danger
                 Color.parseColor("#FFEDE9"), // dangerBg

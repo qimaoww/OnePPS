@@ -27,6 +27,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -35,6 +36,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -49,6 +51,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class MainActivity extends Activity implements ChargeMonitorService.StateListener {
+    public static final String EXTRA_TAB = "extra_tab";
+    public static final int TAB_CHARGE = 0;
+    public static final int TAB_BATTERY = 1;
+    public static final int TAB_SETTINGS = 2;
+
+    private static final String STATE_ACTIVE_TAB = "active_tab";
+    private static final String PROJECT_REPO_URL = "https://github.com/qimaoww/OnePPS";
+    private static final String QQ_GROUP_NUMBER = "462913534";
+    private static final String QQ_GROUP_URL = "https://qm.qq.com/q/TD6oOJQgwg";
     private static final int SLIDER_MIN_W = 18;
     private static final int SLIDER_MAX_W = 55;
     private static final long POLL_INTERVAL_MS = 2500L;
@@ -176,46 +187,36 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private ToggleRow ufcsRow;
     private ToggleRow ufcsBootRow;
 
-    // Collapsible Status Details Card
-    private LinearLayout detailsCard;
-    private LinearLayout detailsUpdateBadge;
-    private TextView detailsUpdateBadgeText;
-    private ChevronIconView detailsChevron;
-    private LinearLayout detailsBody;
-    private ToggleRow keepAliveRow;
-    private KvRow kvAppVersion;
-    private KvRow kvChannel;
-    private KvRow kvDeviceKernel;
-    private KvRow kvModule;
-    private KvRow kvDtboFamily;
-    private KvRow kvDtboMode;
-    private KvRow kvDtboSha;
-    private KvRow kvDtboRescue;
-    private KvRow kvThermal;
-    private KvRow kvCells;
-    private KvRow kvUsbVi;
-    private KvRow kvHealthProto;
-    private KvRow kvFuse;
-    private TextView toggleLogBtn;
-    private TextView copyLogBtn;
-    private TextView checkUpdateBtn;
-    private ScrollView logScroll;
-    private TextView logOutput;
+    // 3-Tab Shell & Responsive Navigation Chrome (BottomNavBar / TabletNavRail)
+    private int activeTab = TAB_CHARGE;
+    private View chargeTabPane;
+    private BatteryDetailsView batteryTabView;
+    private SettingsTabView settingsTabView;
+    private LinearLayout bottomNavBar;
+    private final LinearLayout[] navTabItems = new LinearLayout[3];
+    private final TabIconView[] navTabIcons = new TabIconView[3];
+    private final TextView[] navTabLabels = new TextView[3];
+    private View navSettingsUpdateDot;
+
+    // Live dialog refs & derived driver status for SettingsTabView
+    private TextView dialogLogOutput = null;
+    private ScrollView dialogLogScroll = null;
+    private String lastDriverLabel = "读取中";
+    private int lastDriverColor = 0;
+    private Runnable lastDriverAction = null;
 
     // Runtime state
     private boolean busy = false;
     private boolean dtboBusy = false;
+    private boolean diagExporting = false;
     private boolean updateChecking = false;
     private boolean startupUpdatePrompted = false;
     private UpdateChecker.CheckResult availableUpdate = null;
-    private String appVersionName = "1.2.6";
+    private String appVersionName = "1.2.7";
     private BroadcastReceiver oplusBatteryReceiver = null;
     private boolean userTouchedWatt = false;
     private boolean isResumed = false;
     private boolean firstResumeHandled = false;
-    private boolean detailsExpanded = false;
-    private boolean detailsUserToggled = false;
-    private boolean logsVisible = false;
     private int selectedWatt = 55;
     private String currentPowerMode = "discrete";
     private boolean currentCapDtbo = false;
@@ -252,10 +253,39 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         appVersionName = resolveAppVersionName();
         scopeStore = ChargeArchiveStore.get(getApplicationContext());
         ChargeMonitorService.syncServiceState(getApplicationContext());
-        detailsExpanded = isWideLayout();
+        if (savedInstanceState != null) {
+            activeTab = clampTab(savedInstanceState.getInt(STATE_ACTIVE_TAB, TAB_CHARGE));
+        } else if (getIntent() != null && getIntent().hasExtra(EXTRA_TAB)) {
+            activeTab = clampTab(getIntent().getIntExtra(EXTRA_TAB, TAB_CHARGE));
+        }
         rebuildUi();
         fetchStatus(false);
         checkForUpdates(false);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_ACTIVE_TAB, activeTab);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.hasExtra(EXTRA_TAB)) {
+            selectTab(intent.getIntExtra(EXTRA_TAB, TAB_CHARGE));
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (activeTab != TAB_CHARGE) {
+            selectTab(TAB_CHARGE);
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -270,7 +300,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 }
             });
         }
-        if (keepAliveRow != null) keepAliveRow.toggle.setChecked(ChargeMonitorService.isEnabled(this));
+        if (batteryTabView != null) {
+            batteryTabView.setActiveVisible(activeTab == TAB_BATTERY);
+        }
+        renderSettingsState();
         if (firstResumeHandled) {
             if (telemetryScope != null) telemetryScope.refreshFromStore();
             fetchStatus(false);
@@ -284,6 +317,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     protected void onPause() {
         super.onPause();
         isResumed = false;
+        if (batteryTabView != null) {
+            batteryTabView.setActiveVisible(false);
+        }
         OplusProtocolHelper.unregisterReceiverQuietly(this, oplusBatteryReceiver);
         oplusBatteryReceiver = null;
         ChargeMonitorService.removeStateListener(this);
@@ -292,19 +328,23 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
     @Override
     public void onKeepAliveStateChanged(boolean enabled, boolean running) {
-        if (!isFinishing() && !isDestroyed() && keepAliveRow != null) {
-            keepAliveRow.toggle.setChecked(enabled);
+        if (!isFinishing() && !isDestroyed()) {
+            renderSettingsState();
         }
     }
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        rebuildAndRebindUi();
+    }
+
+    private void rebuildAndRebindUi() {
         if (telemetryScope != null) {
             scopeChannel = telemetryScope.getChannel();
         }
-        if (!detailsUserToggled) {
-            detailsExpanded = isWideLayout();
+        if (batteryTabView != null) {
+            batteryTabView.onHostDestroy();
         }
         rebuildUi();
         if (lastDisconnected) {
@@ -312,16 +352,21 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         } else if (lastStatus != null) {
             renderStatus(lastStatus, lastViaDaemon);
         }
-        if (logOutput != null && !lastLogs.isEmpty()) {
-            logOutput.setText(lastLogs);
-        }
         renderUpdateState();
+        renderSettingsState();
+        if (batteryTabView != null) {
+            batteryTabView.updateLiveStatus(lastStatus, lastDisconnected);
+            batteryTabView.setActiveVisible(isResumed && activeTab == TAB_BATTERY);
+        }
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
         mainHandler.removeCallbacks(pollTask);
+        if (batteryTabView != null) {
+            batteryTabView.onHostDestroy();
+        }
         if (activeToast != null) {
             activeToast.cancel();
             activeToast = null;
@@ -334,6 +379,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
     }
 
+    private static int clampTab(int t) {
+        return (t == TAB_BATTERY || t == TAB_SETTINGS) ? t : TAB_CHARGE;
+    }
+
     private void schedulePoll() {
         mainHandler.removeCallbacks(pollTask);
         if (isResumed) {
@@ -342,8 +391,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     }
 
     private boolean isNightMode() {
-        int flags = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        return flags == Configuration.UI_MODE_NIGHT_YES;
+        return ThemePalette.resolveDark(this);
     }
 
     private boolean isWideLayout() {
@@ -375,8 +423,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     @SuppressWarnings("deprecation")
     private void applySystemBarTheme() {
         Window w = getWindow();
+        boolean wide = isWideLayout();
         w.setStatusBarColor(pal.page);
-        w.setNavigationBarColor(pal.page);
+        w.setNavigationBarColor(wide ? pal.page : pal.card);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             WindowInsetsController c = w.getInsetsController();
             if (c != null) {
@@ -400,62 +449,49 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
     private void rebuildUi() {
         pal = ThemePalette.of(isNightMode());
-        boolean wide = isWideLayout();
+        final boolean wide = isWideLayout();
+        bottomNavBar = null;
 
         FrameLayout rootFrame = new FrameLayout(this);
         rootFrame.setBackgroundColor(pal.page);
-        rootFrame.setOnApplyWindowInsetsListener((v, insets) -> {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                android.graphics.Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
-                v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
-                return WindowInsets.CONSUMED;
-            } else {
-                @SuppressWarnings("deprecation")
-                int top = insets.getSystemWindowInsetTop();
-                @SuppressWarnings("deprecation")
-                int bottom = insets.getSystemWindowInsetBottom();
-                @SuppressWarnings("deprecation")
-                int left = insets.getSystemWindowInsetLeft();
-                @SuppressWarnings("deprecation")
-                int right = insets.getSystemWindowInsetRight();
-                v.setPadding(left, top, right, bottom);
-                return insets.consumeSystemWindowInsets();
-            }
-        });
 
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        rootFrame.addView(shell, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Tab 0: Charge Control Pane
         ScrollView outerScroll = new ScrollView(this);
         outerScroll.setFillViewport(true);
         outerScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         outerScroll.setVerticalScrollBarEnabled(false);
 
         FrameLayout centerHolder = new FrameLayout(this);
-
         LinearLayout contentWrap = new LinearLayout(this);
         contentWrap.setOrientation(LinearLayout.VERTICAL);
         int hPad = dp(wide ? 28 : 16);
-        int vPadTop = dp(wide ? 24 : 16);
-        int vPadBot = dp(wide ? 28 : 26);
+        int vPadTop = dp(wide ? 22 : 14);
+        int vPadBot = dp(wide ? 28 : 22);
         contentWrap.setPadding(hPad, vPadTop, hPad, vPadBot);
 
-        int maxW = dp(1060);
-        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int maxW = dp(1040);
+        int availW = getResources().getDisplayMetrics().widthPixels - (wide ? dp(88) : 0);
         FrameLayout.LayoutParams wrapLp = new FrameLayout.LayoutParams(
-                Math.min(screenW, maxW), ViewGroup.LayoutParams.WRAP_CONTENT);
+                Math.min(Math.max(dp(320), availW), maxW), ViewGroup.LayoutParams.WRAP_CONTENT);
         wrapLp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.TOP;
         centerHolder.addView(contentWrap, wrapLp);
 
         outerScroll.addView(centerHolder, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        rootFrame.addView(outerScroll, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        chargeTabPane = outerScroll;
 
-        // 1. Disconnected Hero Card (same integrated top bar silhouette)
+        // 1. Disconnected Hero Card
         disconnectedCard = buildDisconnectedCard();
         disconnectedCard.setVisibility(View.GONE);
         contentWrap.addView(disconnectedCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 2. Connected Content Area (flush 2-column on wide tablet, 1-column on phone)
+        // 2. Connected Charge Control Content (cleanly without legacy StatusDetailsCard)
         if (wide) {
             LinearLayout grid = new LinearLayout(this);
             grid.setOrientation(LinearLayout.HORIZONTAL);
@@ -463,11 +499,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             LinearLayout leftCol = new LinearLayout(this);
             leftCol.setOrientation(LinearLayout.VERTICAL);
             leftCol.addView(buildMeterCard());
-            LinearLayout dCard = buildDetailsCard();
-            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            dLp.topMargin = dp(16);
-            leftCol.addView(dCard, dLp);
 
             LinearLayout rightCol = new LinearLayout(this);
             rightCol.setOrientation(LinearLayout.VERTICAL);
@@ -495,17 +526,284 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             stack.setOrientation(LinearLayout.VERTICAL);
             addCardSpacing(stack, buildMeterCard(), 14);
             addCardSpacing(stack, buildControlCard(), 14);
-            addCardSpacing(stack, buildUfcsCard(), 14);
-            addCardSpacing(stack, buildDetailsCard(), 0);
+            addCardSpacing(stack, buildUfcsCard(), 0);
             connectedWrap = stack;
             contentWrap.addView(stack, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
+        // Tab 1: Battery Details Pane
+        batteryTabView = new BatteryDetailsView(this, pal, wide, new BatteryTabHost(this));
+
+        // Tab 2: Settings Pane
+        settingsTabView = new SettingsTabView(this, pal, wide, new SettingsTabHost(this));
+
+        FrameLayout tabHost = new FrameLayout(this);
+        tabHost.addView(chargeTabPane, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        tabHost.addView(batteryTabView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        tabHost.addView(settingsTabView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (wide) {
+            shell.addView(buildTabletNavRail(), new LinearLayout.LayoutParams(
+                    dp(88), ViewGroup.LayoutParams.MATCH_PARENT));
+            shell.addView(tabHost, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        } else {
+            shell.addView(tabHost, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            bottomNavBar = buildBottomNavBar();
+            shell.addView(bottomNavBar, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        rootFrame.setOnApplyWindowInsetsListener((v, insets) -> {
+            int left, top, right, bottom;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
+                left = sys.left;
+                top = sys.top;
+                right = sys.right;
+                bottom = sys.bottom;
+            } else {
+                @SuppressWarnings("deprecation")
+                int l = insets.getSystemWindowInsetLeft();
+                @SuppressWarnings("deprecation")
+                int t = insets.getSystemWindowInsetTop();
+                @SuppressWarnings("deprecation")
+                int r = insets.getSystemWindowInsetRight();
+                @SuppressWarnings("deprecation")
+                int b = insets.getSystemWindowInsetBottom();
+                left = l;
+                top = t;
+                right = r;
+                bottom = b;
+            }
+            if (wide || bottomNavBar == null) {
+                v.setPadding(left, top, right, bottom);
+            } else {
+                v.setPadding(left, top, right, 0);
+                bottomNavBar.setPadding(0, 0, 0, bottom);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                return WindowInsets.CONSUMED;
+            } else {
+                @SuppressWarnings("deprecation")
+                WindowInsets consumed = insets.consumeSystemWindowInsets();
+                return consumed;
+            }
+        });
+
         setContentView(rootFrame);
         applySystemBarTheme();
         syncSliderUi(selectedWatt);
-        applyDetailsVisibility();
+        selectTab(activeTab);
+        renderSettingsState();
+    }
+
+    private LinearLayout buildBottomNavBar() {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setBackgroundColor(pal.card);
+
+        View topLine = new View(this);
+        topLine.setBackgroundColor(pal.line);
+        container.addView(topLine, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(10), dp(6), dp(10), dp(6));
+
+        final String[] titles = {"主页", "电池详情", "设置"};
+        final int[] kinds = {TabIconView.HOME, TabIconView.BATTERY, TabIconView.GEAR};
+        for (int i = 0; i < 3; i++) {
+            final int tabIdx = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(dp(8), dp(6), dp(8), dp(6));
+            item.setOnClickListener(v -> selectTab(tabIdx));
+
+            FrameLayout iconBox = new FrameLayout(this);
+            TabIconView icon = new TabIconView(this, kinds[i], pal.muted, pal.card);
+            FrameLayout.LayoutParams iLp = new FrameLayout.LayoutParams(dp(21), dp(21));
+            iLp.gravity = Gravity.CENTER;
+            iconBox.addView(icon, iLp);
+
+            if (i == TAB_SETTINGS) {
+                navSettingsUpdateDot = new View(this);
+                GradientDrawable dotBg = new GradientDrawable();
+                dotBg.setShape(GradientDrawable.OVAL);
+                dotBg.setColor(pal.blue);
+                navSettingsUpdateDot.setBackground(dotBg);
+                navSettingsUpdateDot.setVisibility(View.GONE);
+                FrameLayout.LayoutParams dLp = new FrameLayout.LayoutParams(dp(6), dp(6));
+                dLp.gravity = Gravity.TOP | Gravity.END;
+                iconBox.addView(navSettingsUpdateDot, dLp);
+            }
+
+            item.addView(iconBox, new LinearLayout.LayoutParams(dp(26), dp(22)));
+
+            TextView lbl = new TextView(this);
+            lbl.setText(titles[i]);
+            lbl.setTextColor(pal.muted);
+            lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            lbl.setTypeface(Typeface.DEFAULT_BOLD);
+            lbl.setSingleLine(true);
+            lbl.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lLp.topMargin = dp(2);
+            item.addView(lbl, lLp);
+
+            LinearLayout.LayoutParams itemLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) itemLp.leftMargin = dp(6);
+            row.addView(item, itemLp);
+
+            navTabItems[i] = item;
+            navTabIcons[i] = icon;
+            navTabLabels[i] = lbl;
+        }
+
+        container.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return container;
+    }
+
+    private LinearLayout buildTabletNavRail() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.HORIZONTAL);
+        outer.setBackgroundColor(pal.card);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(10), dp(22), dp(10), dp(20));
+
+        // Top electric-blue brand emblem matching OnePPS icon
+        FrameLayout brandBadge = new FrameLayout(this);
+        GradientDrawable badgeBg = new GradientDrawable(
+                GradientDrawable.Orientation.BL_TR,
+                new int[]{Color.parseColor("#1336B6"), Color.parseColor("#255EEE"), Color.parseColor("#4BA3FD")});
+        badgeBg.setCornerRadius(dp(13));
+        brandBadge.setBackground(badgeBg);
+        BoltIconView badgeBolt = new BoltIconView(this, Color.WHITE);
+        FrameLayout.LayoutParams bbLp = new FrameLayout.LayoutParams(dp(18), dp(20));
+        bbLp.gravity = Gravity.CENTER;
+        brandBadge.addView(badgeBolt, bbLp);
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        brLp.bottomMargin = dp(24);
+        col.addView(brandBadge, brLp);
+
+        final String[] titles = {"主页", "电池详情", "设置"};
+        final int[] kinds = {TabIconView.HOME, TabIconView.BATTERY, TabIconView.GEAR};
+        for (int i = 0; i < 3; i++) {
+            final int tabIdx = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(dp(6), dp(9), dp(6), dp(9));
+            item.setOnClickListener(v -> selectTab(tabIdx));
+
+            FrameLayout iconBox = new FrameLayout(this);
+            TabIconView icon = new TabIconView(this, kinds[i], pal.muted, pal.card);
+            FrameLayout.LayoutParams iLp = new FrameLayout.LayoutParams(dp(21), dp(21));
+            iLp.gravity = Gravity.CENTER;
+            iconBox.addView(icon, iLp);
+
+            if (i == TAB_SETTINGS) {
+                navSettingsUpdateDot = new View(this);
+                GradientDrawable dotBg = new GradientDrawable();
+                dotBg.setShape(GradientDrawable.OVAL);
+                dotBg.setColor(pal.blue);
+                navSettingsUpdateDot.setBackground(dotBg);
+                navSettingsUpdateDot.setVisibility(View.GONE);
+                FrameLayout.LayoutParams dLp = new FrameLayout.LayoutParams(dp(6), dp(6));
+                dLp.gravity = Gravity.TOP | Gravity.END;
+                iconBox.addView(navSettingsUpdateDot, dLp);
+            }
+
+            item.addView(iconBox, new LinearLayout.LayoutParams(dp(26), dp(22)));
+
+            TextView lbl = new TextView(this);
+            lbl.setText(titles[i]);
+            lbl.setTextColor(pal.muted);
+            lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            lbl.setTypeface(Typeface.DEFAULT_BOLD);
+            lbl.setSingleLine(true);
+            lbl.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lLp.topMargin = dp(3);
+            item.addView(lbl, lLp);
+
+            LinearLayout.LayoutParams itemLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) itemLp.topMargin = dp(12);
+            col.addView(item, itemLp);
+
+            navTabItems[i] = item;
+            navTabIcons[i] = icon;
+            navTabLabels[i] = lbl;
+        }
+
+        outer.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        View rightLine = new View(this);
+        rightLine.setBackgroundColor(pal.line);
+        outer.addView(rightLine, new LinearLayout.LayoutParams(
+                Math.max(1, dp(1)), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        return outer;
+    }
+
+    private void selectTab(int tab) {
+        activeTab = clampTab(tab);
+        if (chargeTabPane != null) {
+            chargeTabPane.setVisibility(activeTab == TAB_CHARGE ? View.VISIBLE : View.GONE);
+        }
+        if (batteryTabView != null) {
+            batteryTabView.setVisibility(activeTab == TAB_BATTERY ? View.VISIBLE : View.GONE);
+            batteryTabView.setActiveVisible(isResumed && activeTab == TAB_BATTERY);
+            if (activeTab == TAB_BATTERY) {
+                batteryTabView.updateLiveStatus(lastStatus, lastDisconnected);
+            }
+        }
+        if (settingsTabView != null) {
+            settingsTabView.setVisibility(activeTab == TAB_SETTINGS ? View.VISIBLE : View.GONE);
+            if (activeTab == TAB_SETTINGS) {
+                if (currentCapDtbo && lastDtbo == null && !dtboBusy) {
+                    fetchDtboStatus(true);
+                }
+                renderSettingsState();
+            }
+        }
+        renderNavBar();
+    }
+
+    private void renderNavBar() {
+        int activeCol = pal.dark ? pal.accent : pal.blue;
+        for (int i = 0; i < 3; i++) {
+            boolean sel = (i == activeTab);
+            if (navTabItems[i] != null) {
+                navTabItems[i].setBackground(sel ? roundedBox(pal.tint, 14) : null);
+            }
+            if (navTabIcons[i] != null) {
+                navTabIcons[i].setState(sel ? activeCol : pal.muted, sel ? pal.tint : pal.card, sel);
+            }
+            if (navTabLabels[i] != null) {
+                navTabLabels[i].setTextColor(sel ? activeCol : pal.muted);
+            }
+        }
+        if (navSettingsUpdateDot != null) {
+            boolean hasUpd = availableUpdate != null && availableUpdate.hasUpdate;
+            navSettingsUpdateDot.setVisibility(hasUpd ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void addCardSpacing(LinearLayout parent, View card, int bottomDp) {
@@ -568,7 +866,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 .title(currentCapDtbo ? "PPS 模式" : "动态模式")
                 .tagRow("关闭", OnePpsDialog.TONE_DEFAULT, "4.46V 原厂曲线与温控")
                 .tagRow("均衡加速", OnePpsDialog.TONE_AMBER, "4.565V 冰川曲线 · 亮屏不降流 · 41°C 温控")
-                .tagRow("极速", OnePpsDialog.TONE_DANGER, "4.570V 满血曲线 · 拦截 FCL · 41–43°C 高流")
+                .tagRow("极速", OnePpsDialog.TONE_DANGER, "4.570V 满血 · 拦截 FCL · 44–47°C 温控")
                 .divider()
                 .bullet("内存热切不写分区，拔线切换，重启还原", OnePpsDialog.TONE_ACCENT)
                 .bullet("全档位保留高温与 4.585V 硬件保护，自启自带熔断", OnePpsDialog.TONE_GREEN);
@@ -718,10 +1016,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         lastStatus = null;
         lastLogs = "";
         showFloatingToast("ok", "已切换为" + RootShell.channelModeLabel(resolved));
+        renderSettingsState();
         fetchStatus(false);
-        if (logsVisible) {
-            fetchLogs();
-        }
     }
 
     private View buildIntegratedTopBar(boolean connectedMode) {
@@ -824,7 +1120,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             if (currentCapDtbo && activeTabDtbo) {
                 fetchDtboStatus(false);
             }
-            if (logsVisible) fetchLogs();
         };
         ref.setOnClickListener(refreshClick);
         cap.addView(ref, new LinearLayout.LayoutParams(dp(26), dp(26)));
@@ -910,6 +1205,19 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         btnRow.addView(retry, rLp);
 
         card.addView(btnRow, rowLp);
+
+        TextView diagLink = new TextView(this);
+        diagLink.setText("导出诊断包");
+        diagLink.setTextColor(Color.parseColor("#9EC5FF"));
+        diagLink.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        diagLink.setTypeface(Typeface.DEFAULT_BOLD);
+        diagLink.setGravity(Gravity.CENTER);
+        diagLink.setPadding(dp(12), dp(10), dp(12), dp(2));
+        diagLink.setOnClickListener(v -> showDiagConfirmDialog());
+        LinearLayout.LayoutParams dlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlLp.topMargin = dp(4);
+        card.addView(diagLink, dlLp);
 
         return card;
     }
@@ -1158,9 +1466,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
         meterCard.addView(cellVoltSection, cvSecLp);
 
-        // 4. Sci-Fi Live Charging Telemetry Waveform Scope (tap to open full-screen history & archive page)
-        telemetryScope = new TelemetryScopeView(this, scopeStore, scopeChannel, () ->
-                startActivity(new Intent(this, ChargeHistoryActivity.class)));
+        // 4. Sci-Fi Live Charging Telemetry Waveform Scope (tap to switch directly to Battery Details tab)
+        telemetryScope = new TelemetryScopeView(this, scopeStore, scopeChannel, () -> selectTab(TAB_BATTERY));
         LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         scLp.topMargin = dp(13);
@@ -1816,195 +2123,281 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         return ufcsCard;
     }
 
-    private LinearLayout buildDetailsCard() {
-        detailsCard = buildCard();
-        detailsCard.setPadding(dp(18), dp(15), dp(18), dp(15));
+    private void handleKeepAliveToggle(boolean checked) {
+        if (checked && Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 201);
+            }
+        }
+        ChargeMonitorService.setEnabled(this, checked);
+        renderSettingsState();
+        if (checked) {
+            if (!ChargeMonitorService.isBatteryOptimizationIgnored(this)) {
+                ChargeMonitorService.requestIgnoreBatteryOptimization(this);
+            } else if (ChargeMonitorService.isColorOsDevice(this) && ChargeMonitorService.getColorOsBgAllowed() != 1) {
+                showColorOsUnfreezeDialog();
+            } else {
+                showFloatingToast("ok", "已开启后台保活记录");
+            }
+        } else {
+            showFloatingToast("ok", "已关闭后台保活");
+        }
+    }
 
-        LinearLayout hdr = new LinearLayout(this);
-        hdr.setOrientation(LinearLayout.HORIZONTAL);
-        hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.setMinimumHeight(dp(28));
-        hdr.setOnClickListener(v -> {
-            detailsUserToggled = true;
-            detailsExpanded = !detailsExpanded;
-            applyDetailsVisibility();
-        });
+    private void showColorOsUnfreezeDialog() {
+        OnePpsDialog.of(this, pal)
+                .title("防止 ColorOS 息屏冻结")
+                .bullet("ColorOS 墓碑会在退后台 5 秒后冻结进程，导致息屏断数据", OnePpsDialog.TONE_AMBER)
+                .bullet("在应用详情进入「耗电管理 → 完全允许后台行为」即可彻底解除", OnePpsDialog.TONE_ACCENT)
+                .negative("稍后", null)
+                .positive("前往设置", () -> ChargeMonitorService.openAppPowerSettings(this))
+                .show();
+    }
 
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.HORIZONTAL);
-        left.setGravity(Gravity.CENTER_VERTICAL);
+    private void showArchiveLimitDialog() {
+        if (scopeStore == null) return;
+        final int current = scopeStore.getMaxArchives();
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
 
-        CardIconView statsIcon = new CardIconView(this, CardIconView.STATS, pal.muted);
-        LinearLayout.LayoutParams siLp = new LinearLayout.LayoutParams(dp(20), dp(20));
-        siLp.rightMargin = dp(10);
-        left.addView(statsIcon, siLp);
+        LinearLayout presets = new LinearLayout(this);
+        presets.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        prLp.bottomMargin = dp(10);
 
-        TextView title = new TextView(this);
-        title.setText("状态详情");
-        title.setTextColor(pal.ink);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        left.addView(title);
-        hdr.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setPadding(dp(14), dp(2), dp(14), dp(2));
+        inputRow.setBackground(roundedBox(pal.inset, 12));
 
-        detailsUpdateBadge = new LinearLayout(this);
-        detailsUpdateBadge.setOrientation(LinearLayout.HORIZONTAL);
-        detailsUpdateBadge.setGravity(Gravity.CENTER_VERTICAL);
-        detailsUpdateBadge.setVisibility(View.GONE);
-        detailsUpdateBadge.setOnClickListener(v -> {
-            if (availableUpdate != null) {
-                showUpdateDialog(availableUpdate, false);
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setText(String.valueOf(current));
+        input.setSelection(input.getText().length());
+        input.setTextColor(pal.ink);
+        input.setHintTextColor(pal.muted);
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        input.setTypeface(Typeface.DEFAULT_BOLD);
+        input.setFontFeatureSettings("tnum");
+        input.setBackground(null);
+        input.setPadding(0, dp(10), dp(8), dp(10));
+        inputRow.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView unit = new TextView(this);
+        unit.setText("次");
+        unit.setTextColor(pal.muted);
+        unit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        unit.setTypeface(Typeface.DEFAULT_BOLD);
+        inputRow.addView(unit);
+
+        final int[] vals = {10, 20, 30, 50, 100};
+        final TextView[] chips = new TextView[vals.length];
+        for (int i = 0; i < vals.length; i++) {
+            final int val = vals[i];
+            TextView c = new TextView(this);
+            c.setText(String.valueOf(val));
+            c.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            c.setTypeface(Typeface.DEFAULT_BOLD);
+            c.setFontFeatureSettings("tnum");
+            c.setGravity(Gravity.CENTER);
+            boolean sel = (val == current);
+            c.setTextColor(sel ? Color.WHITE : pal.accent);
+            c.setBackground(roundedBox(sel ? pal.blue : pal.tint, 10));
+            c.setOnClickListener(v -> {
+                input.setText(String.valueOf(val));
+                input.setSelection(input.getText().length());
+                for (int j = 0; j < chips.length; j++) {
+                    boolean active = (vals[j] == val);
+                    chips[j].setTextColor(active ? Color.WHITE : pal.accent);
+                    chips[j].setBackground(roundedBox(active ? pal.blue : pal.tint, 10));
+                }
+            });
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            if (i > 0) cLp.leftMargin = dp(6);
+            presets.addView(c, cLp);
+            chips[i] = c;
+        }
+        wrap.addView(presets, prLp);
+        wrap.addView(inputRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        OnePpsDialog.of(this, pal)
+                .title("历史存档上限")
+                .subtitle("1–200 次，超出自动淘汰最早记录")
+                .customView(wrap)
+                .negative("取消", null)
+                .positive("保存", () -> {
+                    int parsed = parseIntOr(input.getText().toString().trim(), current);
+                    int clamped = Math.max(ChargeArchiveStore.MIN_MAX_ARCHIVES,
+                            Math.min(ChargeArchiveStore.MAX_MAX_ARCHIVES, parsed));
+                    scopeStore.setMaxArchives(clamped);
+                    if (batteryTabView != null) batteryTabView.refreshLimitDisplay();
+                    renderSettingsState();
+                    showFloatingToast("ok", "存档上限已设为 " + clamped + " 次");
+                })
+                .show();
+    }
+
+    private void showDtboInfoDialog() {
+        if (!currentCapDtbo) return;
+        OnePpsDialog dlg = OnePpsDialog.of(this, pal).title("DTBO 管理");
+        if (lastDtbo != null && lastDtboState != null) {
+            String fam = !isEmpty(lastDtbo.get("dtbo_family")) ? lastDtbo.get("dtbo_family") : "—";
+            String sl = !isEmpty(lastDtbo.get("slot")) ? lastDtbo.get("slot") : "—";
+            boolean conflict = "1".equals(lastDtbo.get("trusted_slot_conflict"));
+            String sha = lastDtbo.get("sha256");
+            String shortSha = (sha != null && sha.length() >= 16)
+                    ? (sha.substring(0, 8) + "…" + sha.substring(sha.length() - 7)) : "—";
+            boolean rOk = "1".equals(lastDtbo.get("rescue_ready"));
+            String lastWr = lastDtbo.get("rescue_last_written_slot");
+            String rTxt = rOk ? "已验证" : "写入前生成";
+            if (!isEmpty(lastWr) && !"none".equals(lastWr)) rTxt += "（槽位 " + lastWr + "）";
+
+            dlg.tagRow("固件槽位", OnePpsDialog.TONE_DEFAULT, fam + " · 槽位 " + sl)
+                    .tagRow("管理模式", conflict ? OnePpsDialog.TONE_DANGER : OnePpsDialog.TONE_GREEN,
+                            lastDtboState.modeLabel() + (conflict ? " · 槽位冲突" : " · 校验一致"))
+                    .tagRow("SHA256", OnePpsDialog.TONE_DEFAULT, shortSha)
+                    .tagRow("救援快照", rOk ? OnePpsDialog.TONE_GREEN : OnePpsDialog.TONE_AMBER, rTxt);
+        } else {
+            dlg.message(dtboBusy ? "正在校验 DTBO 状态…" : "点击下方进入充电页 DTBO 面板进行校验与管理。");
+            if (!dtboBusy) fetchDtboStatus(true);
+        }
+        dlg.negative("启动失败恢复", this::showRescueDialog)
+                .positive("前往 DTBO 面板", () -> {
+                    selectTab(TAB_CHARGE);
+                    switchEngineTab(true);
+                })
+                .show();
+    }
+
+    private void showLogsDialog() {
+        ScrollView sv = new ScrollView(this);
+        sv.setBackground(roundedBox(pal.logBg, 12));
+        sv.setPadding(dp(12), dp(10), dp(12), dp(10));
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(240)));
+
+        TextView tv = new TextView(this);
+        tv.setText(lastLogs.isEmpty() ? "正在读取运行日志…" : lastLogs);
+        tv.setTextColor(pal.muted);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setLineSpacing(dp(3), 1.0f);
+        tv.setTextIsSelectable(true);
+        sv.addView(tv);
+
+        dialogLogScroll = sv;
+        dialogLogOutput = tv;
+
+        Dialog dlg = OnePpsDialog.of(this, pal)
+                .title("运行日志")
+                .customView(sv)
+                .negative("关闭", null)
+                .positive("复制日志", this::copyLogs)
+                .tertiary("刷新日志", this::fetchLogs)
+                .show();
+        dlg.setOnDismissListener(d -> {
+            if (dialogLogOutput == tv) {
+                dialogLogOutput = null;
+                dialogLogScroll = null;
             }
         });
-        View uDot = new View(this);
-        GradientDrawable uDotBg = new GradientDrawable();
-        uDotBg.setShape(GradientDrawable.OVAL);
-        uDotBg.setColor(pal.blue);
-        uDot.setBackground(uDotBg);
-        LinearLayout.LayoutParams udLp = new LinearLayout.LayoutParams(dp(6), dp(6));
-        udLp.rightMargin = dp(5);
-        detailsUpdateBadge.addView(uDot, udLp);
+        fetchLogs();
+    }
 
-        detailsUpdateBadgeText = new TextView(this);
-        detailsUpdateBadgeText.setTextColor(pal.accent);
-        detailsUpdateBadgeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        detailsUpdateBadgeText.setTypeface(Typeface.DEFAULT_BOLD);
-        detailsUpdateBadge.addView(detailsUpdateBadgeText);
+    private void renderSettingsState() {
+        if (settingsTabView == null || pal == null) return;
+        SettingsTabView.State st = new SettingsTabView.State();
+        st.appVersion = appVersionName;
+        String verTag = UpdateChecker.normalizeDisplayTag(appVersionName);
 
-        LinearLayout.LayoutParams ubLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ubLp.rightMargin = dp(8);
-        hdr.addView(detailsUpdateBadge, ubLp);
+        String prefChannel = RootShell.getChannelMode(this);
+        String chanSuffix = RootShell.CHANNEL_AUTO.equals(prefChannel) ? "（自动）" : "（固定）";
 
-        detailsChevron = new ChevronIconView(this, pal.muted);
-        hdr.addView(detailsChevron, new LinearLayout.LayoutParams(dp(18), dp(18)));
-        detailsCard.addView(hdr);
+        if (lastDisconnected || lastStatus == null) {
+            st.headerPill = verTag;
+            st.channelLabel = lastDisconnected
+                    ? ("未连接 · " + RootShell.channelModeLabel(prefChannel))
+                    : "读取中";
+            st.channelColor = lastDisconnected ? pal.amber : pal.accent;
+            st.deviceFwLabel = Build.MODEL != null ? Build.MODEL : "Android";
+            st.driverLabel = lastDisconnected ? "未连接" : "读取中";
+            st.driverColor = pal.muted;
+            st.driverClickable = false;
+            st.showDtbo = false;
+            st.showFuse = false;
+        } else {
+            Map<String, String> d = lastStatus;
+            String adapter = d.get("adapter");
+            if (adapter == null || adapter.isEmpty()) adapter = "generic";
+            String model = d.get("model");
+            if (model == null || model.isEmpty()) model = adapter.toUpperCase(Locale.US);
+            String kver = d.get("kver");
+            String shortKver = (kver != null && !kver.isEmpty()) ? kver.split("-")[0] : "--";
+            String fwOrKver = cleanFirmwareLabel(adapter, d.get("matched_firmware"), shortKver);
+            boolean isKsuActive = lastViaDaemon || "ksu_linked".equals(d.get("run_mode"));
+            boolean capPps = "1".equals(d.get("cap_pps"));
+            boolean capDtbo = "1".equals(d.get("cap_dtbo"));
+            boolean fuseTripped = "1".equals(d.get("fuse_tripped"));
 
-        detailsBody = new LinearLayout(this);
-        detailsBody.setOrientation(LinearLayout.VERTICAL);
-        detailsBody.addView(buildHairline(10, 6));
+            if (isWideLayout()) {
+                String friendly = friendlyDeviceName(adapter, model);
+                st.headerPill = friendly.equalsIgnoreCase(model)
+                        ? (model + " · " + verTag)
+                        : (friendly + " · " + model + " · " + verTag);
+            } else {
+                st.headerPill = verTag;
+            }
 
-        keepAliveRow = addToggleRow(detailsBody, "后台保活记录", checked -> {
-            if (checked && Build.VERSION.SDK_INT >= 33) {
-                if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 201);
+            st.channelLabel = (isKsuActive ? "KSU 联动" : "独立 Root") + chanSuffix;
+            st.channelColor = pal.accent;
+            st.deviceFwLabel = model + " · " + fwOrKver;
+            st.driverLabel = lastDriverLabel;
+            st.driverColor = lastDriverColor != 0 ? lastDriverColor : pal.muted;
+            st.driverClickable = lastDriverAction != null;
+
+            st.showDtbo = capDtbo;
+            if (capDtbo) {
+                if (lastDtbo != null && lastDtboState != null) {
+                    String sl = !isEmpty(lastDtbo.get("slot")) ? lastDtbo.get("slot") : "—";
+                    boolean conflict = "1".equals(lastDtbo.get("trusted_slot_conflict"));
+                    st.dtboLabel = lastDtboState.modeLabel() + " · 槽位 " + sl;
+                    st.dtboColor = conflict ? pal.danger : pal.muted;
+                } else {
+                    st.dtboLabel = dtboBusy ? "校验中…" : "点击查看";
+                    st.dtboColor = pal.muted;
                 }
             }
-            ChargeMonitorService.setEnabled(this, checked);
-            keepAliveRow.toggle.setChecked(checked);
-            if (checked && !ChargeMonitorService.isBatteryOptimizationIgnored(this)) {
-                ChargeMonitorService.requestIgnoreBatteryOptimization(this);
-            }
-            showFloatingToast("ok", checked ? "已开启后台保活记录" : "已关闭后台保活");
-        });
-        keepAliveRow.toggle.setChecked(ChargeMonitorService.isEnabled(this));
-        detailsBody.addView(buildHairline(4, 6));
 
-        kvAppVersion = addKvRow(detailsBody, "应用版本");
-        kvAppVersion.row.setOnClickListener(v -> {
-            if (availableUpdate != null) {
-                showUpdateDialog(availableUpdate, false);
-            } else {
-                checkForUpdates(true);
-            }
-        });
-        kvChannel = addKvRow(detailsBody, "运行通道");
-        kvChannel.row.setOnClickListener(v -> showChannelDialog());
-        kvDeviceKernel = addKvRow(detailsBody, "设备 / 固件");
-        kvModule = addKvRow(detailsBody, "内核驱动");
-        kvDtboFamily = addKvRow(detailsBody, "DTBO 固件 / 槽位");
-        kvDtboMode = addKvRow(detailsBody, "DTBO 管理模式");
-        kvDtboSha = addKvRow(detailsBody, "DTBO SHA256");
-        kvDtboRescue = addKvRow(detailsBody, "原厂救援快照");
-        kvThermal = addKvRow(detailsBody, "温控 / 亮屏");
-        kvCells = addKvRow(detailsBody, "Cell 1 / Cell 2");
-        kvUsbVi = addKvRow(detailsBody, "USB 电压 / 电流");
-        kvHealthProto = addKvRow(detailsBody, "电池健康 / 协议");
-        kvFuse = addKvRow(detailsBody, "开机熔断");
+            st.showFuse = capPps;
+            st.fuseTripped = fuseTripped;
+        }
 
-        LinearLayout tools = new LinearLayout(this);
-        tools.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tLp.topMargin = dp(12);
-        tools.setLayoutParams(tLp);
+        st.keepAliveEnabled = ChargeMonitorService.isEnabled(this);
+        boolean isColorOs = ChargeMonitorService.isColorOsDevice(this);
+        boolean batIgnored = ChargeMonitorService.isBatteryOptimizationIgnored(this);
+        boolean colorOsAllowed = ChargeMonitorService.getColorOsBgAllowed() == 1;
+        st.showUnfreezeRow = isColorOs || !batIgnored;
+        if (isColorOs) {
+            st.unfreezeTitle = "ColorOS 防冻结设置";
+            st.unfreezeAllowed = batIgnored && colorOsAllowed;
+            st.unfreezeBadge = st.unfreezeAllowed ? "已放行" : "去设置";
+        } else {
+            st.unfreezeTitle = "电池优化白名单";
+            st.unfreezeAllowed = batIgnored;
+            st.unfreezeBadge = batIgnored ? "已放行" : "去设置";
+        }
 
-        toggleLogBtn = new TextView(this);
-        toggleLogBtn.setText(logsVisible ? "收起日志" : "运行日志");
-        toggleLogBtn.setTextColor(pal.accent);
-        toggleLogBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        toggleLogBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        toggleLogBtn.setGravity(Gravity.CENTER);
-        toggleLogBtn.setBackground(roundedBox(pal.tint, 12));
-        toggleLogBtn.setOnClickListener(v -> {
-            logsVisible = !logsVisible;
-            toggleLogBtn.setText(logsVisible ? "收起日志" : "运行日志");
-            logScroll.setVisibility(logsVisible ? View.VISIBLE : View.GONE);
-            if (logsVisible) fetchLogs();
-        });
-        LinearLayout.LayoutParams lbLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        lbLp.rightMargin = dp(4);
-        tools.addView(toggleLogBtn, lbLp);
+        st.maxArchives = scopeStore != null ? scopeStore.getMaxArchives() : ChargeArchiveStore.DEFAULT_MAX_ARCHIVES;
+        st.themeMode = ThemePalette.getThemeMode(this);
+        st.diagExporting = diagExporting;
+        st.updateChecking = updateChecking;
+        st.hasUpdate = availableUpdate != null && availableUpdate.hasUpdate;
+        st.latestUpdateTag = st.hasUpdate ? availableUpdate.latestTag : "";
 
-        copyLogBtn = new TextView(this);
-        copyLogBtn.setText("复制日志");
-        copyLogBtn.setTextColor(pal.accent);
-        copyLogBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        copyLogBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        copyLogBtn.setGravity(Gravity.CENTER);
-        copyLogBtn.setBackground(roundedBox(pal.tint, 12));
-        copyLogBtn.setOnClickListener(v -> copyLogs());
-        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        cbLp.leftMargin = dp(4);
-        cbLp.rightMargin = dp(4);
-        tools.addView(copyLogBtn, cbLp);
-
-        checkUpdateBtn = new TextView(this);
-        checkUpdateBtn.setText("检查更新");
-        checkUpdateBtn.setTextColor(pal.accent);
-        checkUpdateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        checkUpdateBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        checkUpdateBtn.setGravity(Gravity.CENTER);
-        checkUpdateBtn.setBackground(roundedBox(pal.tint, 12));
-        checkUpdateBtn.setOnClickListener(v -> {
-            if (availableUpdate != null) {
-                showUpdateDialog(availableUpdate, false);
-            } else {
-                checkForUpdates(true);
-            }
-        });
-        LinearLayout.LayoutParams cuLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        cuLp.leftMargin = dp(4);
-        tools.addView(checkUpdateBtn, cuLp);
-
-        detailsBody.addView(tools);
-
-        logScroll = new ScrollView(this);
-        logScroll.setBackground(roundedBox(pal.logBg, 12));
-        logScroll.setPadding(dp(12), dp(10), dp(12), dp(10));
-        logScroll.setVisibility(logsVisible ? View.VISIBLE : View.GONE);
-        logScroll.setOnTouchListener((v, ev) -> {
-            v.getParent().requestDisallowInterceptTouchEvent(true);
-            return false;
-        });
-
-        logOutput = new TextView(this);
-        logOutput.setText(lastLogs.isEmpty() ? "点击「运行日志」读取…" : lastLogs);
-        logOutput.setTextColor(pal.muted);
-        logOutput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        logOutput.setTypeface(Typeface.MONOSPACE);
-        logOutput.setLineSpacing(dp(3), 1.0f);
-        logOutput.setTextIsSelectable(true);
-        logScroll.addView(logOutput);
-
-        LinearLayout.LayoutParams lsLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(156));
-        lsLp.topMargin = dp(10);
-        detailsBody.addView(logScroll, lsLp);
-
-        detailsCard.addView(detailsBody);
-        renderUpdateState();
-        return detailsCard;
+        settingsTabView.render(st);
     }
 
     private String resolveAppVersionName() {
@@ -2014,45 +2407,149 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 return pi.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "1.2.6";
+        return "1.2.7";
+    }
+
+    private void showDiagConfirmDialog() {
+        if (diagExporting) {
+            showFloatingToast("warn", "正在采集中，请稍候");
+            return;
+        }
+        final boolean[] includeCurves = new boolean[]{true};
+
+        LinearLayout curveCard = new LinearLayout(this);
+        curveCard.setOrientation(LinearLayout.HORIZONTAL);
+        curveCard.setGravity(Gravity.CENTER_VERTICAL);
+        curveCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        curveCard.setBackground(roundedBox(pal.inset, 14));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText("附带最近充/放电曲线");
+        tvTitle.setTextColor(pal.ink);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        texts.addView(tvTitle);
+
+        TextView tvSub = new TextView(this);
+        tvSub.setText("含实时与最近 2 条归档，便于定位掉功率");
+        tvSub.setTextColor(pal.muted);
+        tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.4f);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.topMargin = dp(2);
+        texts.addView(tvSub, sLp);
+
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tLp.rightMargin = dp(10);
+        curveCard.addView(texts, tLp);
+
+        NativeSwitch curveSw = new NativeSwitch(this, pal, dp(46), dp(27), dp(21), dp(3));
+        curveSw.setChecked(true);
+        View.OnClickListener toggleCurve = v -> {
+            includeCurves[0] = !includeCurves[0];
+            curveSw.setChecked(includeCurves[0]);
+        };
+        curveSw.setOnClickListener(toggleCurve);
+        curveCard.setOnClickListener(toggleCurve);
+        curveCard.addView(curveSw);
+
+        OnePpsDialog.of(this, pal)
+                .title("导出诊断包")
+                .bullet("采集内核驱动、投票器、dmesg、协议广播与运行日志", OnePpsDialog.TONE_ACCENT)
+                .bullet("已自动脱敏，不含序列号、IMEI 或第三方应用信息", OnePpsDialog.TONE_GREEN)
+                .customView(curveCard)
+                .negative("取消", null)
+                .positive("开始采集", () -> startDiagnosticExport(includeCurves[0]))
+                .show();
+    }
+
+    private void startDiagnosticExport(boolean includeCurves) {
+        if (diagExporting || updateExecutor == null) return;
+        diagExporting = true;
+        renderSettingsState();
+        showFloatingToast("ok", "正在采集诊断信息…");
+        final Context appCtx = getApplicationContext();
+        updateExecutor.execute(() -> {
+            DiagnosticExporter.BundleResult res = DiagnosticExporter.export(appCtx, includeCurves);
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                diagExporting = false;
+                renderSettingsState();
+                if (!res.ok) {
+                    showFloatingToast("err", res.error.isEmpty() ? "导出诊断包失败" : res.error);
+                    return;
+                }
+                showDiagResultDialog(res);
+            });
+        });
+    }
+
+    private void showDiagResultDialog(DiagnosticExporter.BundleResult res) {
+        if (res == null || isFinishing() || isDestroyed()) return;
+        OnePpsDialog dlg = OnePpsDialog.of(this, pal)
+                .badge(res.levelLabel + " · " + res.formattedSize(), res.levelTone)
+                .title("诊断包已就绪")
+                .subtitle(res.fileName);
+
+        int shown = 0;
+        for (DiagnosticExporter.Finding f : res.findings) {
+            if (shown >= 4) break;
+            int tone = f.severity == DiagnosticExporter.SEV_ERR
+                    ? OnePpsDialog.TONE_DANGER
+                    : (f.severity == DiagnosticExporter.SEV_WARN ? OnePpsDialog.TONE_AMBER : OnePpsDialog.TONE_GREEN);
+            dlg.tagRow(f.severityTag(), tone, f.message);
+            shown++;
+        }
+
+        dlg.negative("保存到下载", () -> saveDiagBundleToDownloads(res))
+                .positive("直接分享", () -> shareDiagBundle(res))
+                .tertiary("复制精简摘要", () -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("OnePPS Diag", res.compactSummaryText));
+                        showFloatingToast("ok", "诊断摘要已复制");
+                    }
+                })
+                .show();
+    }
+
+    private void saveDiagBundleToDownloads(DiagnosticExporter.BundleResult res) {
+        final Context appCtx = getApplicationContext();
+        updateExecutor.execute(() -> {
+            try {
+                DiagnosticExporter.saveToDownloads(appCtx, res.zipFile, res.fileName);
+                mainHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showFloatingToast("ok", "已保存至 Download/OnePPS/" + res.fileName);
+                    }
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showFloatingToast("err", "保存失败：" + e.getMessage());
+                    }
+                });
+            }
+        });
+    }
+
+    private void shareDiagBundle(DiagnosticExporter.BundleResult res) {
+        try {
+            Intent share = DiagnosticExporter.buildShareIntent(this, res.zipFile, res.compactSummaryText);
+            startActivity(share);
+        } catch (Exception e) {
+            showFloatingToast("err", "无法拉起分享面板，已改为保存到下载");
+            saveDiagBundleToDownloads(res);
+        }
     }
 
     private void renderUpdateState() {
-        String curTag = UpdateChecker.normalizeDisplayTag(appVersionName);
-        if (kvAppVersion != null) {
-            if (availableUpdate != null && availableUpdate.hasUpdate) {
-                kvAppVersion.set(curTag + " → " + availableUpdate.latestTag, true);
-                kvAppVersion.value.setTextColor(pal.accent);
-            } else {
-                kvAppVersion.set(curTag, true);
-                kvAppVersion.value.setTextColor(pal.ink);
-            }
-        }
-        if (detailsUpdateBadge != null && detailsUpdateBadgeText != null) {
-            if (availableUpdate != null && availableUpdate.hasUpdate) {
-                detailsUpdateBadgeText.setText("有新版 " + availableUpdate.latestTag);
-                detailsUpdateBadge.setVisibility(View.VISIBLE);
-            } else {
-                detailsUpdateBadge.setVisibility(View.GONE);
-            }
-        }
-        if (checkUpdateBtn != null) {
-            checkUpdateBtn.setEnabled(!updateChecking);
-            checkUpdateBtn.setAlpha(updateChecking ? 0.55f : 1.0f);
-            if (updateChecking) {
-                checkUpdateBtn.setText("检查中…");
-                checkUpdateBtn.setTextColor(pal.accent);
-                checkUpdateBtn.setBackground(roundedBox(pal.tint, 12));
-            } else if (availableUpdate != null && availableUpdate.hasUpdate) {
-                checkUpdateBtn.setText("更新版本");
-                checkUpdateBtn.setTextColor(Color.WHITE);
-                checkUpdateBtn.setBackground(roundedBox(pal.blue, 12));
-            } else {
-                checkUpdateBtn.setText("检查更新");
-                checkUpdateBtn.setTextColor(pal.accent);
-                checkUpdateBtn.setBackground(roundedBox(pal.tint, 12));
-            }
-        }
+        renderNavBar();
+        renderSettingsState();
     }
 
     private void checkForUpdates(boolean manual) {
@@ -2135,6 +2632,26 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         dlg.show();
     }
 
+    private void openQqGroup() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(QQ_GROUP_URL));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            copyQqGroupNumber("未找到 QQ 或浏览器，已复制群号 " + QQ_GROUP_NUMBER);
+        }
+    }
+
+    private void copyQqGroupNumber(String toastMsg) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("OnePPS QQ Group", QQ_GROUP_NUMBER));
+            showFloatingToast("ok", toastMsg);
+        } else {
+            showFloatingToast("err", "无法复制到剪贴板");
+        }
+    }
+
     private void openReleaseUrl(String url) {
         String target = (url != null && !url.isEmpty()) ? url : UpdateChecker.RELEASES_PAGE;
         try {
@@ -2150,43 +2667,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 showFloatingToast("err", "无法打开浏览器");
             }
         }
-    }
-
-    private void applyDetailsVisibility() {
-        if (detailsBody != null) {
-            detailsBody.setVisibility(detailsExpanded ? View.VISIBLE : View.GONE);
-        }
-        if (detailsChevron != null) {
-            detailsChevron.setExpanded(detailsExpanded);
-        }
-    }
-
-    private KvRow addKvRow(LinearLayout parent, String label) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(4), 0, dp(4));
-
-        TextView k = new TextView(this);
-        k.setText(label);
-        k.setTextColor(pal.muted);
-        k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        row.addView(k, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView v = new TextView(this);
-        v.setText("—");
-        v.setTextColor(pal.ink);
-        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        v.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        v.setGravity(Gravity.END);
-        v.setSingleLine(true);
-        v.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        vLp.leftMargin = dp(12);
-        row.addView(v, vLp);
-
-        parent.addView(row);
-        return new KvRow(row, v);
     }
 
     private TileBtn buildTileBtn(String title, String sub, int leftM, int rightM, int heightDp, Runnable onClick) {
@@ -2672,6 +3152,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         String displayMsg = !lastDisconnectedMsg.isEmpty() ? lastDisconnectedMsg : fallbackMsg;
         if (disconnectedTitle != null) disconnectedTitle.setText(title);
         if (disconnectedMsg != null) disconnectedMsg.setText(displayMsg);
+        if (batteryTabView != null) batteryTabView.updateLiveStatus(null, true);
+        renderSettingsState();
         if (!silent) {
             showFloatingToast("err", displayMsg);
         }
@@ -2829,6 +3311,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         lastDisconnected = false;
         disconnectedCard.setVisibility(View.GONE);
         connectedWrap.setVisibility(View.VISIBLE);
+        ChargeMonitorService.updateColorOsBgAllowed(d.get("coloros_bg_allow"));
 
         String adapter = d.get("adapter");
         if (adapter == null || adapter.isEmpty()) adapter = "generic";
@@ -2960,10 +3443,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         // 3. Unified PPS Mode Card (hidden completely on generic devices!)
         if (!capPps && !capDtbo) {
             controlCard.setVisibility(View.GONE);
-            if (!detailsUserToggled && !detailsExpanded) {
-                detailsExpanded = true;
-                applyDetailsVisibility();
-            }
         } else {
             controlCard.setVisibility(View.VISIBLE);
             boolean dynLive = loaded && activeW > 0;
@@ -3144,96 +3623,29 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             ufcsBootRow.setEnabled(ufcsDisabled && !busy && !dtboBusy);
         }
 
-        // 5. Status Details KV (strictly non-duplicated telemetry; DTBO rows strictly hidden when cap_dtbo == 0!)
-        String prefChannel = RootShell.getChannelMode(this);
+        // 5. Update driver banner, Battery Details tab, and Settings tab state
         boolean isKsuActive = viaDaemon || "ksu_linked".equals(runMode);
-        String channelSuffix = RootShell.CHANNEL_AUTO.equals(prefChannel) ? "（自动）" : "（固定）";
-        kvChannel.set((isKsuActive ? "KSU 联动" : "独立 Root") + channelSuffix + " ›", true);
-        kvChannel.value.setTextColor(pal.accent);
-
-        String fwOrKver = cleanFirmwareLabel(adapter, matchedFw, shortKver);
-        String modTag = (modVer != null && !modVer.isEmpty()) ? (" (" + modVer + ")") : "";
-        kvDeviceKernel.set(model + " · " + fwOrKver + modTag, true);
-
         renderKoDriverStatus(d, adapter, koName, loaded, isKsuActive, dtboActive, koOk, bootDeferred, configW);
-
-        boolean showDtboDetails = capDtbo && lastDtbo != null && lastDtboState != null;
-        if (showDtboDetails) {
-            String fam = !isEmpty(lastDtbo.get("dtbo_family")) ? lastDtbo.get("dtbo_family") : "—";
-            String sl = !isEmpty(lastDtbo.get("slot")) ? lastDtbo.get("slot") : "—";
-            kvDtboFamily.set(fam + " · 槽位 " + sl, true);
-
-            boolean conflict = "1".equals(lastDtbo.get("trusted_slot_conflict"));
-            kvDtboMode.set(lastDtboState.modeLabel() + (conflict ? " · 槽位冲突" : " · 校验一致"), true);
-            kvDtboMode.value.setTextColor(conflict ? pal.danger : pal.green);
-
-            String sha = lastDtbo.get("sha256");
-            String shortSha = (sha != null && sha.length() >= 16)
-                    ? (sha.substring(0, 8) + "…" + sha.substring(sha.length() - 7)) : "—";
-            kvDtboSha.set(shortSha, true);
-
-            boolean rOk = "1".equals(lastDtbo.get("rescue_ready"));
-            String lastWr = lastDtbo.get("rescue_last_written_slot");
-            String rTxt = rOk ? "已验证" : "写入前生成";
-            if (!isEmpty(lastWr) && !"none".equals(lastWr)) rTxt += "（槽位 " + lastWr + "）";
-            kvDtboRescue.set(rTxt, true);
-            kvDtboRescue.value.setTextColor(rOk ? pal.green : pal.muted);
-        } else {
-            kvDtboFamily.set("", false);
-            kvDtboMode.set("", false);
-            kvDtboSha.set("", false);
-            kvDtboRescue.set("", false);
+        if (capDtbo && lastDtbo == null && !dtboBusy && isEmpty(dtboReadError)) {
+            fetchDtboStatus(true);
         }
-
-        String cdVal = d.get("cooldown_val");
-        String cdVoter = d.get("cooldown_voter");
-        boolean cdZero = "PPS_BOOST_VOTER".equals(cdVoter) || (activeBoost > 0 && "0".equals(cdVal));
-        String cdStr = cdZero ? "COOL_DOWN = 0" : ((cdVal != null && !cdVal.isEmpty() && !cdVal.startsWith("-")) ? ("温控 " + cdVal) : "原厂温控");
-        String ledStr = (loaded && activeBoost > 0 && ledFilterOk) ? "亮屏不降流" : "原厂亮屏";
-        kvThermal.set(cdStr + " · " + ledStr, true);
-
-        if (hasDualCell) {
-            int deltaMv = (int) Math.round(Math.abs(c1 - c2) * 1000.0);
-            kvCells.set(String.format(Locale.US, "%.3f / %.3f V · Δ%d mV", c1, c2, deltaMv), true);
-        } else {
-            kvCells.set("", false);
+        if (batteryTabView != null) {
+            batteryTabView.updateLiveStatus(d, false);
         }
+        renderSettingsState();
+    }
 
-        if (!Double.isNaN(usbV) && usbV > 1.0) {
-            if (!Double.isNaN(usbA) && usbA > 0.01) {
-                kvUsbVi.set(String.format(Locale.US, "%.2f V · %.2f A", usbV, usbA), true);
-            } else {
-                kvUsbVi.set(String.format(Locale.US, "%.2f V", usbV), true);
-            }
-        } else {
-            kvUsbVi.set("—", true);
-        }
-
-        String soh = d.get("soh");
-        StringBuilder hp = new StringBuilder();
-        if (soh != null && !soh.isEmpty()) hp.append(soh).append("%");
-        if (t.pluggedOnline || charging) {
-            if (hp.length() > 0) hp.append(" · ");
-            hp.append(protoLabel);
-            if (t.negotiatedWattage > 0) {
-                hp.append(' ').append(t.negotiatedWattage).append('W');
-            }
-        }
-        kvHealthProto.set(hp.toString(), hp.length() > 0);
-
-        if (capPps) {
-            kvFuse.set(fuseTripped ? "已熔断停用" : "正常待命", true);
-            kvFuse.value.setTextColor(fuseTripped ? pal.danger : pal.green);
-        } else {
-            kvFuse.set("", false);
-        }
+    private void setDriverStatusMeta(String label, int color, Runnable action) {
+        lastDriverLabel = label;
+        lastDriverColor = color;
+        lastDriverAction = action;
     }
 
     private void renderKoDriverStatus(Map<String, String> d, String adapter, String koName,
                                       boolean loaded, boolean isKsuActive, boolean dtboActive, boolean koOk,
                                       boolean bootDeferred, int configW) {
         if (koName == null || koName.isEmpty()) {
-            kvModule.set("", false);
+            setDriverStatusMeta("通用监测模式", pal.muted, null);
             if (koRebootBanner != null) koRebootBanner.setVisibility(View.GONE);
             return;
         }
@@ -3243,16 +3655,13 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         boolean showBannerInDyn = !dtboActive && koOk;
 
         if (!hasRevMeta && "pjx110".equals(adapter) && isKsuActive) {
-            // Connected to legacy KSU bridge (< v1.3.0-rc9) that does not emit ko_source/ko_rev
             if (loaded) {
-                kvModule.set("KSU 模块 · 旧版（建议升级 rc9+）", true);
-                kvModule.value.setTextColor(pal.amber);
+                setDriverStatusMeta("KSU 模块 · 旧版（建议升级 rc9+）", pal.amber, this::showChannelDialog);
                 showKoBanner(showBannerInDyn, false,
                         "当前 KSU 模块版本较旧，无法识别驱动来源，建议升级至 v1.3.0-rc9+ 或切至独立 Root",
                         "切换通道", this::showChannelDialog);
             } else {
-                kvModule.set("未加载 · KSU 模块旧版", true);
-                kvModule.value.setTextColor(pal.muted);
+                setDriverStatusMeta("未加载 · KSU 模块旧版", pal.muted, null);
                 if (koRebootBanner != null) koRebootBanner.setVisibility(View.GONE);
             }
             return;
@@ -3275,23 +3684,21 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 String defReason = d.get("boot_deferred_reason");
                 int targetW = configW > 0 ? configW : 55;
                 String readyRev = expRev > 1 ? (" (r" + expRev + ")") : "";
-                kvModule.set("待拔线自启 · " + wantChan + " 最新" + readyRev, true);
-                kvModule.value.setTextColor(pal.amber);
+                Runnable applyDeferred = () -> {
+                    if (!busy) runMutation("apply", String.valueOf(targetW), "", "已启用 " + targetW + "W");
+                };
+                setDriverStatusMeta("待拔线自启 · " + wantChan + " 最新" + readyRev, pal.amber, applyDeferred);
                 showKoBanner(showBannerInDyn, false,
                         !isEmpty(defReason) ? defReason : ("开机时正在快充，拔线后自动启用 " + targetW + "W"),
-                        "立即启用", () -> {
-                            if (!busy) runMutation("apply", String.valueOf(targetW), "", "已启用 " + targetW + "W");
-                        });
+                        "立即启用", applyDeferred);
             } else if (!isLatest) {
-                kvModule.set("未加载 · " + wantChan + " 驱动非最新", true);
-                kvModule.value.setTextColor(pal.amber);
+                setDriverStatusMeta("未加载 · " + wantChan + " 驱动非最新", pal.amber, this::showChannelDialog);
                 showKoBanner(showBannerInDyn, false,
                         !isEmpty(reason) ? reason : "当前 KSU 模块驱动非最新，建议升级模块或切至独立 Root",
                         "切换通道", this::showChannelDialog);
             } else {
                 String readyRev = expRev > 1 ? (" (r" + expRev + ")") : "";
-                kvModule.set("未加载 · " + wantChan + " 最新就绪" + readyRev, true);
-                kvModule.value.setTextColor(pal.muted);
+                setDriverStatusMeta("未加载 · " + wantChan + " 最新就绪" + readyRev, pal.muted, null);
                 if (koRebootBanner != null) koRebootBanner.setVisibility(View.GONE);
             }
             return;
@@ -3300,35 +3707,33 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         String srcText = "ksu".equals(src) ? "KSU 模块" : ("apk".equals(src) ? "APK 内置" : "旧版驱动");
 
         if (isLatest && chanMatch) {
-            kvModule.set(srcText + " · 最新" + revTag, true);
-            kvModule.value.setTextColor(pal.green);
+            setDriverStatusMeta(srcText + " · 最新" + revTag, pal.green, null);
             if (koRebootBanner != null) koRebootBanner.setVisibility(View.GONE);
             return;
         }
 
         if (hotReloadable) {
             String detail = !isLatest ? (srcText + " · 非最新 · 需热重载") : (srcText + " · 待热切至 " + wantChan);
-            kvModule.set(detail, true);
-            kvModule.value.setTextColor(pal.amber);
+            Runnable reapply = () -> {
+                if (!busy) runMutation("apply", String.valueOf(selectedWatt), "", "已重新加载当前通道驱动");
+            };
+            setDriverStatusMeta(detail, pal.amber, reapply);
             showKoBanner(showBannerInDyn, !isLatest,
                     !isEmpty(reason) ? reason : "点击「重新应用」即可热切换至当前通道最新驱动",
-                    "重新应用", () -> {
-                        if (!busy) runMutation("apply", String.valueOf(selectedWatt), "", "已重新加载当前通道驱动");
-                    });
+                    "重新应用", reapply);
             return;
         }
 
         if (!isLatest) {
             if (needReboot) {
                 String rTxt = loadedRev > 0 ? (" (r" + loadedRev + ")") : "";
-                kvModule.set(srcText + rTxt + " · 非最新 · 需重启", true);
-                kvModule.value.setTextColor(pal.danger);
                 final String finalReason = !isEmpty(reason) ? reason : "内核内存仍驻留旧版驱动，请重启手机生效最新版";
-                showKoBanner(showBannerInDyn, true, finalReason, "立即重启", () -> confirmKoReboot(finalReason));
+                Runnable rebootAct = () -> confirmKoReboot(finalReason);
+                setDriverStatusMeta(srcText + rTxt + " · 非最新 · 需重启", pal.danger, rebootAct);
+                showKoBanner(showBannerInDyn, true, finalReason, "立即重启", rebootAct);
             } else {
                 String rTxt = loadedRev > 0 ? (" (r" + loadedRev + ")") : "";
-                kvModule.set(srcText + rTxt + " · 非最新", true);
-                kvModule.value.setTextColor(pal.amber);
+                setDriverStatusMeta(srcText + rTxt + " · 非最新", pal.amber, this::showChannelDialog);
                 showKoBanner(showBannerInDyn, false,
                         !isEmpty(reason) ? reason : "当前 KSU 模块驱动非最新，请升级至 v1.3.0-rc9+ 并重启或切至独立 Root",
                         "切换通道", this::showChannelDialog);
@@ -3336,13 +3741,12 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             return;
         }
 
-        // Latest rev, but loaded by the other channel (KSU vs APK)
-        kvModule.set(srcText + revTag + " · 需重启切至 " + wantChan, true);
-        kvModule.value.setTextColor(pal.amber);
         final String crossReason = !isEmpty(reason)
                 ? reason
                 : ("内存仍运行" + srcText + "驱动，重启后生效" + (isKsuActive ? " KSU 模块" : " APK 内置") + "驱动");
-        showKoBanner(showBannerInDyn, false, crossReason, "立即重启", () -> confirmKoReboot(crossReason));
+        Runnable crossAct = () -> confirmKoReboot(crossReason);
+        setDriverStatusMeta(srcText + revTag + " · 需重启切至 " + wantChan, pal.amber, crossAct);
+        showKoBanner(showBannerInDyn, false, crossReason, "立即重启", crossAct);
     }
 
     private void showKoBanner(boolean allowShow, boolean danger, String msg, String btnLabel, Runnable onClick) {
@@ -3477,10 +3881,14 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             String txt = !res.stdout.trim().isEmpty() ? res.stdout.trim() : res.stderr.trim();
             lastLogs = txt.isEmpty() ? "暂无日志" : txt;
         }
-        if (logOutput != null) {
-            logOutput.setText(lastLogs);
-            if (logsVisible) {
-                logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+        if (dialogLogOutput != null) {
+            dialogLogOutput.setText(lastLogs);
+            if (dialogLogScroll != null) {
+                dialogLogScroll.post(() -> {
+                    if (dialogLogScroll != null) {
+                        dialogLogScroll.fullScroll(View.FOCUS_DOWN);
+                    }
+                });
             }
         }
     }
@@ -3494,7 +3902,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         executor.execute(() -> {
             RootShell.Result res = RootShell.callCtl(appCtx, action, arg1, arg2);
             RootShell.Result stRes = RootShell.callCtl(appCtx, "status", "");
-            final RootShell.Result logRes = logsVisible ? RootShell.callCtl(appCtx, "logs", "") : null;
+            final RootShell.Result logRes = dialogLogOutput != null ? RootShell.callCtl(appCtx, "logs", "") : null;
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 setBusy(false);
@@ -3855,6 +4263,163 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
     }
 
+    private static final class TabIconView extends View {
+        static final int HOME = 0;
+        static final int BATTERY = 1;
+        static final int GEAR = 2;
+
+        private final int kind;
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint cutoutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rect = new RectF();
+        private boolean selected = false;
+
+        TabIconView(Context ctx, int kind, int color, int cutoutColor) {
+            super(ctx);
+            this.kind = kind;
+            float d = ctx.getResources().getDisplayMetrics().density;
+            fillPaint.setColor(color);
+            fillPaint.setStyle(Paint.Style.FILL);
+            strokePaint.setColor(color);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+            strokePaint.setStrokeWidth(d * 1.75f);
+            cutoutPaint.setColor(cutoutColor);
+            cutoutPaint.setStyle(Paint.Style.FILL);
+        }
+
+        void setState(int color, int cutoutColor, boolean sel) {
+            if (fillPaint.getColor() != color || cutoutPaint.getColor() != cutoutColor || selected != sel) {
+                fillPaint.setColor(color);
+                strokePaint.setColor(color);
+                cutoutPaint.setColor(cutoutColor);
+                selected = sel;
+                invalidate();
+            }
+        }
+
+        private void buildHomePath(float ox, float oy, float s, boolean includeDoorCutout) {
+            path.reset();
+            if (includeDoorCutout) {
+                path.moveTo(ox + 3.4f * s, oy + 10.6f * s);
+                path.lineTo(ox + 12.0f * s, oy + 3.4f * s);
+                path.lineTo(ox + 20.6f * s, oy + 10.6f * s);
+                path.lineTo(ox + 20.6f * s, oy + 19.2f * s);
+                path.quadTo(ox + 20.6f * s, oy + 20.8f * s, ox + 19.0f * s, oy + 20.8f * s);
+                path.lineTo(ox + 14.6f * s, oy + 20.8f * s);
+                path.lineTo(ox + 14.6f * s, oy + 15.2f * s);
+                path.quadTo(ox + 14.6f * s, oy + 14.0f * s, ox + 13.4f * s, oy + 14.0f * s);
+                path.lineTo(ox + 10.6f * s, oy + 14.0f * s);
+                path.quadTo(ox + 9.4f * s, oy + 14.0f * s, ox + 9.4f * s, oy + 15.2f * s);
+                path.lineTo(ox + 9.4f * s, oy + 20.8f * s);
+                path.lineTo(ox + 5.0f * s, oy + 20.8f * s);
+                path.quadTo(ox + 3.4f * s, oy + 20.8f * s, ox + 3.4f * s, oy + 19.2f * s);
+                path.close();
+            } else {
+                path.moveTo(ox + 3.4f * s, oy + 10.6f * s);
+                path.lineTo(ox + 12.0f * s, oy + 3.4f * s);
+                path.lineTo(ox + 20.6f * s, oy + 10.6f * s);
+                path.lineTo(ox + 20.6f * s, oy + 19.2f * s);
+                path.quadTo(ox + 20.6f * s, oy + 20.8f * s, ox + 19.0f * s, oy + 20.8f * s);
+                path.lineTo(ox + 5.0f * s, oy + 20.8f * s);
+                path.quadTo(ox + 3.4f * s, oy + 20.8f * s, ox + 3.4f * s, oy + 19.2f * s);
+                path.close();
+            }
+        }
+
+        private void buildGearPath(float cx, float cy, float s) {
+            // Continuous 6-tooth mechanical cogwheel silhouette (unmistakable Settings gear, NEVER a sun)
+            final int teeth = 6;
+            final float rOut = 9.7f * s;
+            final float rIn = 7.1f * s;
+            final double step = (Math.PI * 2.0) / teeth;
+            path.reset();
+            for (int i = 0; i < teeth; i++) {
+                double base = -Math.PI / 2.0 + i * step;
+                double a1 = base - step * 0.21;
+                double a2 = base - step * 0.13;
+                double a3 = base + step * 0.13;
+                double a4 = base + step * 0.21;
+                double a5 = base + step * 0.50;
+
+                float x1 = cx + (float) Math.cos(a1) * rIn;
+                float y1 = cy + (float) Math.sin(a1) * rIn;
+                float x2 = cx + (float) Math.cos(a2) * rOut;
+                float y2 = cy + (float) Math.sin(a2) * rOut;
+                float x3 = cx + (float) Math.cos(a3) * rOut;
+                float y3 = cy + (float) Math.sin(a3) * rOut;
+                float x4 = cx + (float) Math.cos(a4) * rIn;
+                float y4 = cy + (float) Math.sin(a4) * rIn;
+                float x5 = cx + (float) Math.cos(a5) * rIn;
+                float y5 = cy + (float) Math.sin(a5) * rIn;
+
+                if (i == 0) path.moveTo(x1, y1);
+                else path.lineTo(x1, y1);
+                path.lineTo(x2, y2);
+                path.lineTo(x3, y3);
+                path.lineTo(x4, y4);
+                path.lineTo(x5, y5);
+            }
+            path.close();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float s = Math.min(w, h) / 24f;
+            if (s <= 0f) return;
+            float ox = (w - 24f * s) * 0.5f;
+            float oy = (h - 24f * s) * 0.5f;
+
+            if (kind == HOME) {
+                if (selected) {
+                    buildHomePath(ox, oy, s, false);
+                    canvas.drawPath(path, fillPaint);
+                    rect.set(ox + 9.5f * s, oy + 13.8f * s, ox + 14.5f * s, oy + 20.9f * s);
+                    canvas.drawRoundRect(rect, 1.5f * s, 1.5f * s, cutoutPaint);
+                } else {
+                    buildHomePath(ox, oy, s, true);
+                    canvas.drawPath(path, strokePaint);
+                }
+            } else if (kind == BATTERY) {
+                rect.set(ox + 2.0f * s, oy + 6.0f * s, ox + 18.6f * s, oy + 18.0f * s);
+                if (selected) {
+                    canvas.drawRoundRect(rect, 3.0f * s, 3.0f * s, fillPaint);
+                    rect.set(ox + 19.6f * s, oy + 9.4f * s, ox + 22.0f * s, oy + 14.6f * s);
+                    canvas.drawRoundRect(rect, 1.1f * s, 1.1f * s, fillPaint);
+                    // Crisp dual-cell charge bars inside filled battery
+                    rect.set(ox + 5.0f * s, oy + 9.0f * s, ox + 8.6f * s, oy + 15.0f * s);
+                    canvas.drawRoundRect(rect, 1.0f * s, 1.0f * s, cutoutPaint);
+                    rect.set(ox + 10.2f * s, oy + 9.0f * s, ox + 13.8f * s, oy + 15.0f * s);
+                    canvas.drawRoundRect(rect, 1.0f * s, 1.0f * s, cutoutPaint);
+                } else {
+                    canvas.drawRoundRect(rect, 3.0f * s, 3.0f * s, strokePaint);
+                    rect.set(ox + 19.8f * s, oy + 9.5f * s, ox + 22.0f * s, oy + 14.5f * s);
+                    canvas.drawRoundRect(rect, 1.1f * s, 1.1f * s, fillPaint);
+                    rect.set(ox + 5.2f * s, oy + 9.2f * s, ox + 8.4f * s, oy + 14.8f * s);
+                    canvas.drawRoundRect(rect, 0.9f * s, 0.9f * s, fillPaint);
+                    rect.set(ox + 10.0f * s, oy + 9.2f * s, ox + 13.2f * s, oy + 14.8f * s);
+                    canvas.drawRoundRect(rect, 0.9f * s, 0.9f * s, fillPaint);
+                }
+            } else {
+                float cx = ox + 12f * s;
+                float cy = oy + 12f * s;
+                buildGearPath(cx, cy, s);
+                if (selected) {
+                    canvas.drawPath(path, fillPaint);
+                    canvas.drawCircle(cx, cy, 3.3f * s, cutoutPaint);
+                } else {
+                    canvas.drawPath(path, strokePaint);
+                    canvas.drawCircle(cx, cy, 3.3f * s, strokePaint);
+                }
+            }
+        }
+    }
+
     private static final class BoltIconView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
@@ -4050,6 +4615,112 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             thumb.setLayoutParams(lp);
             thumb.requestLayout();
             invalidate();
+        }
+    }
+
+    private static final class BatteryTabHost implements BatteryDetailsView.Host {
+        private final MainActivity act;
+        BatteryTabHost(MainActivity act) { this.act = act; }
+
+        @Override
+        public void onEditArchiveLimit() {
+            act.showArchiveLimitDialog();
+        }
+
+        @Override
+        public void onShowToast(String type, String msg) {
+            act.showFloatingToast(type, msg);
+        }
+    }
+
+    private static final class SettingsTabHost implements SettingsTabView.Host {
+        private final MainActivity act;
+        SettingsTabHost(MainActivity act) { this.act = act; }
+
+        @Override
+        public void onSelectChannel() {
+            act.showChannelDialog();
+        }
+
+        @Override
+        public void onDriverRowClicked() {
+            if (act.lastDriverAction != null) {
+                act.lastDriverAction.run();
+            }
+        }
+
+        @Override
+        public void onOpenDtboInfo() {
+            act.showDtboInfoDialog();
+        }
+
+        @Override
+        public void onClearFuse() {
+            if (!act.busy && !act.dtboBusy) {
+                act.runMutation("clear_fuse", "", "", "已清除开机熔断标记");
+            }
+        }
+
+        @Override
+        public void onToggleKeepAlive(boolean next) {
+            act.handleKeepAliveToggle(next);
+        }
+
+        @Override
+        public void onOpenUnfreezeSettings() {
+            if (!ChargeMonitorService.isBatteryOptimizationIgnored(act)) {
+                ChargeMonitorService.requestIgnoreBatteryOptimization(act);
+            } else if (ChargeMonitorService.isColorOsDevice(act)) {
+                act.showColorOsUnfreezeDialog();
+            } else {
+                ChargeMonitorService.openAppPowerSettings(act);
+            }
+        }
+
+        @Override
+        public void onEditArchiveLimit() {
+            act.showArchiveLimitDialog();
+        }
+
+        @Override
+        public void onSelectThemeMode(int mode) {
+            if (ThemePalette.getThemeMode(act) == mode) return;
+            ThemePalette.setThemeMode(act, mode);
+            act.rebuildAndRebindUi();
+        }
+
+        @Override
+        public void onExportDiag() {
+            act.showDiagConfirmDialog();
+        }
+
+        @Override
+        public void onViewLogs() {
+            act.showLogsDialog();
+        }
+
+        @Override
+        public void onCheckUpdate() {
+            if (act.availableUpdate != null && act.availableUpdate.hasUpdate) {
+                act.showUpdateDialog(act.availableUpdate, false);
+            } else {
+                act.checkForUpdates(true);
+            }
+        }
+
+        @Override
+        public void onOpenQqGroup() {
+            act.openQqGroup();
+        }
+
+        @Override
+        public void onCopyQqGroup() {
+            act.copyQqGroupNumber("已复制 QQ 群号 " + QQ_GROUP_NUMBER);
+        }
+
+        @Override
+        public void onOpenProjectRepo() {
+            act.openReleaseUrl(PROJECT_REPO_URL);
         }
     }
 
