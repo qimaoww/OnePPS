@@ -158,6 +158,12 @@ public final class TelemetryScopeView extends LinearLayout {
         renderAll();
     }
 
+    public void setAnimating(boolean active) {
+        if (canvasView != null) {
+            canvasView.setAnimating(active);
+        }
+    }
+
     private void renderAll() {
         tabTray.select(channel, Color.parseColor("#26FFFFFF"), true);
         for (int i = 0; i < 3; i++) {
@@ -260,6 +266,7 @@ public final class TelemetryScopeView extends LinearLayout {
         private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private ValueAnimator flowAnim;
         private float streamPhase = 0f;
+        private boolean animating = false;
         private final Paint scrubLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint scrubFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint scrubRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -541,20 +548,39 @@ public final class TelemetryScopeView extends LinearLayout {
             }
         }
 
+        void setAnimating(boolean active) {
+            if (animating == active) return;
+            animating = active;
+            syncFlowAnim();
+        }
+
+        private void syncFlowAnim() {
+            boolean shouldRun = animating && isAttachedToWindow()
+                    && getVisibility() == VISIBLE && MotionFx.animatorsEnabled();
+            if (shouldRun) {
+                if (flowAnim == null) {
+                    flowAnim = ValueAnimator.ofFloat(0f, 1f);
+                    flowAnim.setDuration(2400L);
+                    flowAnim.setRepeatCount(ValueAnimator.INFINITE);
+                    flowAnim.setInterpolator(new LinearInterpolator());
+                    flowAnim.addUpdateListener(anim -> {
+                        streamPhase = (Float) anim.getAnimatedValue();
+                        if (!primaryPts.isEmpty()) invalidate();
+                    });
+                    flowAnim.start();
+                }
+            } else {
+                if (flowAnim != null) {
+                    flowAnim.cancel();
+                    flowAnim = null;
+                }
+            }
+        }
+
         @Override
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
-            if (flowAnim == null) {
-                flowAnim = ValueAnimator.ofFloat(0f, 1f);
-                flowAnim.setDuration(2400L);
-                flowAnim.setRepeatCount(ValueAnimator.INFINITE);
-                flowAnim.setInterpolator(new LinearInterpolator());
-                flowAnim.addUpdateListener(anim -> {
-                    streamPhase = (Float) anim.getAnimatedValue();
-                    if (!primaryPts.isEmpty()) invalidate();
-                });
-                flowAnim.start();
-            }
+            syncFlowAnim();
         }
 
         @Override
@@ -564,6 +590,12 @@ public final class TelemetryScopeView extends LinearLayout {
                 flowAnim = null;
             }
             super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            syncFlowAnim();
         }
 
         @Override

@@ -25,11 +25,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class RootShell {
     public static final String WORK_DIR = "/data/adb/onepps";
-    public static final String PAYLOAD_STAMP = "128_r9_fast";
+    public static final String PAYLOAD_STAMP = "129_r9_hardened";
     public static final String DAEMON_SOCKET = "onepps_ctl";
     public static final int ERR_ROOT_DENIED = -13;
     public static final int ERR_CHANNEL_UNAVAILABLE = -14;
@@ -209,9 +210,19 @@ public final class RootShell {
         }
     }
 
+    public static void closePersistentSession() {
+        synchronized (PERSISTENT_LOCK) {
+            closePersistentLocked();
+        }
+    }
+
     private static void closePersistentLocked() {
         persistentVerifiedRoot = false;
         if (persistentIn != null) {
+            try {
+                persistentIn.write("exit\n".getBytes(StandardCharsets.US_ASCII));
+                persistentIn.flush();
+            } catch (Exception ignored) {}
             try { persistentIn.close(); } catch (Exception ignored) {}
             persistentIn = null;
         }
@@ -227,7 +238,7 @@ public final class RootShell {
 
     private static boolean ensurePersistentSessionLocked() {
         if (persistentProc != null && persistentIn != null && persistentOut != null) {
-            if (persistentProc.isAlive() && persistentVerifiedRoot) {
+            if (persistentProc.isAlive()) {
                 return true;
             }
             closePersistentLocked();
@@ -239,7 +250,7 @@ public final class RootShell {
             persistentProc = p;
             persistentIn = p.getOutputStream();
             persistentOut = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8), 8192);
-            persistentVerifiedRoot = true;
+            persistentVerifiedRoot = false;
             return true;
         } catch (IOException e) {
             closePersistentLocked();
@@ -254,6 +265,7 @@ public final class RootShell {
     private static Result execSuFast(String command, long timeoutMs) {
         synchronized (PERSISTENT_LOCK) {
             for (int attempt = 0; attempt < 2; attempt++) {
+                final boolean wasVerified = persistentVerifiedRoot;
                 if (!ensurePersistentSessionLocked()) {
                     return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
                 }
@@ -261,21 +273,23 @@ public final class RootShell {
                 final long seq = CMD_SEQ.getAndIncrement();
                 final String errMark = "__ONEPPS_ERR_" + seq + "__";
                 final String endPrefix = "__ONEPPS_END_" + seq + "_";
-                final boolean[] timedOut = new boolean[]{false};
+                final AtomicBoolean timedOut = new AtomicBoolean(false);
                 ScheduledFuture<?> killTask = null;
                 if (timeoutMs > 0) {
                     killTask = WATCHDOG.schedule(() -> {
-                        timedOut[0] = true;
+                        timedOut.set(true);
                         try { procRef.destroyForcibly(); } catch (Exception ignored) {}
                     }, timeoutMs, TimeUnit.MILLISECONDS);
                 }
                 try {
                     String script =
                             "__ef=\"/dev/.onepps_err_$$\"\n" +
+                            "trap 'rm -f \"$__ef\"' EXIT\n" +
                             "( " + command + " ) 2>\"$__ef\"\n" +
                             "__rc=$?\n" +
                             "printf '\\n" + errMark + "\\n'\n" +
                             "if [ -s \"$__ef\" ]; then cat \"$__ef\"; fi\n" +
+                            "rm -f \"$__ef\"\n" +
                             "printf '\\n" + endPrefix + "%d__\\n' \"$__rc\"\n";
                     persistentIn.write(script.getBytes(StandardCharsets.UTF_8));
                     persistentIn.flush();
@@ -303,23 +317,25 @@ public final class RootShell {
                     }
                     if (killTask != null) killTask.cancel(false);
 
-                    if (timedOut[0]) {
+                    if (timedOut.get()) {
                         closePersistentLocked();
                         return new Result(-124, outSb.toString(), "执行超时");
                     }
                     if (!gotEnd) {
                         closePersistentLocked();
-                        if (attempt == 0) continue;
+                        // Only retry once when recovering a previously verified root shell (avoid double su prompt)
+                        if (attempt == 0 && wasVerified) continue;
                         return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
                     }
+                    persistentVerifiedRoot = true;
                     return new Result(exitCode, outSb.toString(), errSb.toString());
                 } catch (IOException e) {
                     if (killTask != null) killTask.cancel(false);
                     closePersistentLocked();
-                    if (timedOut[0]) {
+                    if (timedOut.get()) {
                         return new Result(-124, "", "执行超时");
                     }
-                    if (attempt == 0) continue;
+                    if (attempt == 0 && wasVerified) continue;
                     return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
                 }
             }
@@ -438,13 +454,19 @@ public final class RootShell {
             if (channelMode != null) {
                 probe.append("_cm=''; [ -r '").append(WORK_DIR).append("/channel_mode' ] && IFS= read -r _cm < '").append(WORK_DIR).append("/channel_mode'; ");
                 probe.append("if [ \"$_cm\" != '").append(channelMode).append("' ]; then ");
-                probe.append("/system/bin/sh '").append(WORK_DIR).append("/onepps_ctl.sh' sync_channel ").append(channelMode).append(" >/dev/null 2>&1; ");
+                probe.append("/system/bin/sh '").append(WORK_DIR).append("/onepps_ctl.sh' sync_channel ").append(channelMode).append(" >/dev/null 2>&1 || exit 15; ");
                 probe.append("fi; ");
             }
             probe.append("echo READY; exit 0; ");
             probe.append("fi; echo NEED_SYNC");
 
             Result r = execSuFast(probe.toString(), 6000);
+            if (r.code == 15) {
+                // Payload is valid, but sync_channel failed transiently: allow call to proceed and retry sync next time
+                payloadSynced = true;
+                syncedChannelMode = null;
+                return new Result(0, "READY_SYNC_RETRY", "");
+            }
             if (r.code != 0) {
                 payloadSynced = false;
                 return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
@@ -472,7 +494,7 @@ public final class RootShell {
                     "mkdir -p '" + WORK_DIR + "' && " +
                     "cp -rf '" + stageDir.getAbsolutePath() + "/.' '" + WORK_DIR + "/' && " +
                     "printf '%s\\n' '" + PAYLOAD_STAMP + "' > '" + WORK_DIR + "/.apk_ver' && " +
-                    "rm -f /dev/.onepps_static_cache_v1 /dev/.onepps_pjx110_env_cache_v1 2>/dev/null; " +
+                    "rm -f /dev/.onepps_static_cache_v* /dev/.onepps_pjx110_env_cache_v* /dev/.onepps_opd2407_ko_cache_v* 2>/dev/null; " +
                     "chmod 755 '" + WORK_DIR + "' '" + WORK_DIR + "/onepps_ctl.sh' && " +
                     "chmod 644 '" + WORK_DIR + "/.apk_ver' && " +
                     "if [ -d '" + WORK_DIR + "/devices' ]; then " +
@@ -508,7 +530,7 @@ public final class RootShell {
             syncedChannelMode = null;
             if (init.code == ERR_ROOT_DENIED && !CHANNEL_ROOT.equals(resolved)) {
                 return new Result(0,
-                        "channel_mode=" + resolved + "\nksu_boot_disabled=0\nstandalone_boot_disabled=0\n",
+                        "channel_mode=" + resolved + "\nksu_boot_disabled=0\nstandalone_boot_disabled=0\nsync_skipped_no_root=1\n",
                         "");
             }
             return init;

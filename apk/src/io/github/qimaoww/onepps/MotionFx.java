@@ -24,6 +24,9 @@ import android.view.animation.PathInterpolator;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Unified 60/120fps native Material 3 motion, haptic & accessibility toolkit for OnePPS.
  * Zero external dependencies; respects system reduced-motion setting & 2.5s polling idempotency.
@@ -41,6 +44,7 @@ public final class MotionFx {
     private static final int TAG_TXT_ANIM = 0x70110003;
     private static final int TAG_TXT_COL = 0x70110004;
     private static final int TAG_TRANS_QUEUED = 0x70110005;
+    private static final int TAG_MULTI_DELEGATE = 0x70110006;
 
     private MotionFx() {}
 
@@ -75,17 +79,37 @@ public final class MotionFx {
      */
     public static void expandTouchTarget(View target, int minSizeDp) {
         if (target == null) return;
-        View parentView = (View) target.getParent();
-        if (parentView == null) return;
-        parentView.post(() -> {
-            Rect r = new Rect();
-            target.getHitRect(r);
-            int minPx = Math.round(dp(target.getContext(), minSizeDp));
-            int dx = Math.max(0, (minPx - r.width()) / 2);
-            int dy = Math.max(0, (minPx - r.height()) / 2);
-            if (dx > 0 || dy > 0) {
-                r.inset(-dx, -dy);
-                parentView.setTouchDelegate(new TouchDelegate(r, target));
+        android.view.ViewParent p = target.getParent();
+        if (!(p instanceof ViewGroup)) return;
+        expandTouchTarget((ViewGroup) p, target, minSizeDp);
+    }
+
+    /**
+     * Expand a target's touch area inside an ancestor ViewGroup tall/wide enough to host
+     * the full minSizeDp x minSizeDp hit rect (supports multiple expanded targets per host).
+     */
+    public static void expandTouchTarget(ViewGroup delegateHost, View target, int minSizeDp) {
+        if (delegateHost == null || target == null) return;
+        delegateHost.post(() -> {
+            if (target.getWidth() <= 0 || target.getHeight() <= 0) return;
+            try {
+                Rect r = new Rect(0, 0, target.getWidth(), target.getHeight());
+                delegateHost.offsetDescendantRectToMyCoords(target, r);
+                int minPx = Math.round(dp(target.getContext(), minSizeDp));
+                int dx = Math.max(0, (minPx - r.width()) / 2);
+                int dy = Math.max(0, (minPx - r.height()) / 2);
+                if (dx > 0 || dy > 0) {
+                    r.inset(-dx, -dy);
+                    MultiTouchDelegate multi = (MultiTouchDelegate) delegateHost.getTag(TAG_MULTI_DELEGATE);
+                    if (multi == null) {
+                        multi = new MultiTouchDelegate(delegateHost);
+                        delegateHost.setTag(TAG_MULTI_DELEGATE, multi);
+                        delegateHost.setTouchDelegate(multi);
+                    }
+                    multi.add(new TouchDelegate(r, target));
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Target no longer descendant of delegateHost
             }
         });
     }
@@ -548,6 +572,31 @@ public final class MotionFx {
                 slideAnim = null;
             }
             super.onDetachedFromWindow();
+        }
+    }
+
+    private static final class MultiTouchDelegate extends TouchDelegate {
+        private final List<TouchDelegate> delegates = new ArrayList<>();
+
+        MultiTouchDelegate(View host) {
+            super(new Rect(), host);
+        }
+
+        void add(TouchDelegate td) {
+            if (td != null) delegates.add(td);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            float x = event.getX();
+            float y = event.getY();
+            for (int i = delegates.size() - 1; i >= 0; i--) {
+                event.setLocation(x, y);
+                if (delegates.get(i).onTouchEvent(event)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 

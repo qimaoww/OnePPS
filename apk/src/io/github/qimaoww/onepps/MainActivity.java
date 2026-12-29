@@ -217,7 +217,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private boolean updateChecking = false;
     private boolean startupUpdatePrompted = false;
     private UpdateChecker.CheckResult availableUpdate = null;
-    private String appVersionName = "1.2.8";
+    private String appVersionName = "1.2.9";
     private BroadcastReceiver oplusBatteryReceiver = null;
     private boolean userTouchedWatt = false;
     private boolean isResumed = false;
@@ -340,6 +340,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         if (batteryTabView != null) {
             batteryTabView.setActiveVisible(activeTab == TAB_BATTERY);
         }
+        if (telemetryScope != null) {
+            telemetryScope.setAnimating(activeTab == TAB_CHARGE);
+        }
         if (chargingPulseActive) {
             startChargingPulse();
         }
@@ -359,6 +362,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         isResumed = false;
         if (batteryTabView != null) {
             batteryTabView.setActiveVisible(false);
+        }
+        if (telemetryScope != null) {
+            telemetryScope.setAnimating(false);
         }
         OplusProtocolHelper.unregisterReceiverQuietly(this, oplusBatteryReceiver);
         oplusBatteryReceiver = null;
@@ -381,9 +387,11 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     }
 
     private void rebuildAndRebindUi() {
+        OnePpsDialog.dismissActive(this);
         stopChargingPulse();
         firstStatusRendered = false;
         if (telemetryScope != null) {
+            telemetryScope.setAnimating(false);
             scopeChannel = telemetryScope.getChannel();
         }
         if (batteryTabView != null) {
@@ -404,6 +412,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
         renderUpdateState();
         renderSettingsState();
+        if (telemetryScope != null) {
+            telemetryScope.setAnimating(isResumed && activeTab == TAB_CHARGE);
+        }
         if (batteryTabView != null) {
             batteryTabView.updateLiveStatus(lastStatus, lastDisconnected);
             batteryTabView.setActiveVisible(isResumed && activeTab == TAB_BATTERY);
@@ -413,6 +424,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        OnePpsDialog.dismissActive(this);
         if (Build.VERSION.SDK_INT >= 33 && predictiveBackRegistered && predictiveBackCallback != null) {
             try {
                 PredictiveBackHelper.unregister(this, predictiveBackCallback);
@@ -420,6 +432,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             predictiveBackRegistered = false;
         }
         stopChargingPulse();
+        if (telemetryScope != null) {
+            telemetryScope.setAnimating(false);
+        }
         mainHandler.removeCallbacks(pollTask);
         if (batteryTabView != null) {
             batteryTabView.onHostDestroy();
@@ -433,6 +448,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         }
         if (updateExecutor != null) {
             updateExecutor.shutdownNow();
+        }
+        if (!ChargeMonitorService.isRunning()) {
+            RootShell.closePersistentSession();
         }
     }
 
@@ -912,6 +930,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                     .start();
         }
 
+        if (telemetryScope != null) {
+            telemetryScope.setAnimating(isResumed && activeTab == TAB_CHARGE);
+        }
         if (batteryTabView != null) {
             batteryTabView.setActiveVisible(isResumed && activeTab == TAB_BATTERY);
             if (activeTab == TAB_BATTERY) {
@@ -1250,6 +1271,11 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         executor.execute(() -> {
             RootShell.Result syncRes = RootShell.syncChannelMode(appCtx, resolved);
             RootShell.Result stRes = RootShell.callCtl(appCtx, "status", "");
+            Map<String, String> freshData = (stRes != null && stRes.code == 0)
+                    ? RootShell.parseKv(stRes.stdout) : null;
+            if (freshData != null && !freshData.isEmpty()) {
+                recordFreshSampleBg(appCtx, freshData);
+            }
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 setBusy(false);
@@ -1257,11 +1283,14 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                         ? RootShell.parseKv(syncRes.stdout) : null;
                 boolean ksuBootOff = syncKv != null && "1".equals(syncKv.get("ksu_boot_disabled"));
                 boolean standaloneBootOff = syncKv != null && "1".equals(syncKv.get("standalone_boot_disabled"));
+                boolean syncSkippedNoRoot = syncKv != null && "1".equals(syncKv.get("sync_skipped_no_root"));
                 String label = RootShell.channelModeLabel(resolved);
                 if (ksuBootOff) {
                     showFloatingToast("ok", "已切至" + label + "，已自动关闭 KSU 开机自启");
                 } else if (standaloneBootOff) {
                     showFloatingToast("ok", "已切至" + label + "，已自动关闭独立 Root 开机自启");
+                } else if (syncSkippedNoRoot && RootShell.CHANNEL_ROOT.equals(prevMode)) {
+                    showFloatingToast("warn", "已切至" + label + "（无 Root 权限，若曾开独立自启请确认关闭）");
                 } else {
                     showFloatingToast("ok", "已切换为" + label);
                 }
@@ -1269,11 +1298,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 if (mySeq == stateSeq.get() && stRes != null) {
                     if (stRes.code == RootShell.ERR_ROOT_DENIED || stRes.code == RootShell.ERR_CHANNEL_UNAVAILABLE) {
                         renderDisconnected(false, stRes.stderr.trim());
-                    } else if (stRes.code == 0) {
-                        Map<String, String> data = RootShell.parseKv(stRes.stdout);
-                        lastStatus = data;
+                    } else if (freshData != null) {
+                        lastStatus = freshData;
                         lastViaDaemon = stRes.viaDaemon;
-                        renderStatus(data, stRes.viaDaemon, true);
+                        renderStatus(freshData, stRes.viaDaemon);
                     } else {
                         showFloatingToast("err", stRes.stderr.isEmpty()
                                 ? ("读取失败 (rc=" + stRes.code + ")") : stRes.stderr.trim());
@@ -1284,7 +1312,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         });
     }
 
-    private View buildIntegratedTopBar(boolean connectedMode) {
+    private View buildIntegratedTopBar(boolean connectedMode, ViewGroup touchHost) {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -1406,6 +1434,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
         bar.addView(cap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)));
+        if (touchHost != null) {
+            MotionFx.expandTouchTarget(touchHost, chanBtn, 48);
+            MotionFx.expandTouchTarget(touchHost, ref, 48);
+        }
         return bar;
     }
 
@@ -1420,7 +1452,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         bg.setStroke(Math.max(1, dp(1)), Color.parseColor("#2E4066"));
         card.setBackground(bg);
 
-        card.addView(buildIntegratedTopBar(false));
+        card.addView(buildIntegratedTopBar(false, card));
 
         View div = new View(this);
         div.setBackgroundColor(Color.parseColor("#2496D2FF"));
@@ -1510,7 +1542,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         meterCard.setPadding(dp(18), dp(16), dp(18), dp(16));
 
         // 1. Integrated Brand + Device + Machined Frosted Channel Capsule
-        meterCard.addView(buildIntegratedTopBar(true));
+        meterCard.addView(buildIntegratedTopBar(true, meterCard));
 
         // 2. Hero Power + Right Segmented LED SOC Matrix
         LinearLayout mid = new LinearLayout(this);
@@ -1822,7 +1854,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(19), dp(19));
         hLp.leftMargin = dp(8);
         titleLeft.addView(helpBtn, hLp);
-        MotionFx.expandTouchTarget(helpBtn, 48);
 
         head.addView(titleLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -1833,6 +1864,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         ctlStatusText.setTypeface(Typeface.DEFAULT_BOLD);
         head.addView(ctlStatusText);
         controlCard.addView(head);
+        MotionFx.expandTouchTarget(controlCard, helpBtn, 48);
 
         // Unified Engine Switcher with fluid sliding pill (STRICTLY GONE when cap_dtbo == 0!)
         engineTabBar = new MotionFx.SlidingSegmentTray(this, 11f, true);
@@ -2453,7 +2485,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(dp(19), dp(19));
         hbLp.leftMargin = dp(8);
         titleLeft.addView(helpBtn, hbLp);
-        MotionFx.expandTouchTarget(helpBtn, 48);
 
         head.addView(titleLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -2464,6 +2495,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         ufcsStatusText.setTypeface(Typeface.DEFAULT_BOLD);
         head.addView(ufcsStatusText);
         ufcsCard.addView(head);
+        MotionFx.expandTouchTarget(ufcsCard, helpBtn, 48);
 
         ufcsRow = addToggleRow(ufcsCard, "关闭 UFCS", checked -> {
             boolean keepBoot = checked && ufcsBootRow.toggle.isChecked();
@@ -2763,7 +2795,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 return pi.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "1.2.8";
+        return "1.2.9";
     }
 
     private void showDiagConfirmDialog() {
@@ -3576,10 +3608,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             ctlStatusText.setTextColor(pal.accent);
             dtboHintText.setText(isEmpty(dtboPhase) ? "正在校验 DTBO…" : dtboPhase);
             dtboHintText.setTextColor(pal.muted);
-            MotionFx.setVisibleAnimated(controlCard, dtboHintText, true);
-            MotionFx.setVisibleAnimated(controlCard, dtboErrTools, false);
-            MotionFx.setVisibleAnimated(controlCard, dtboNormalWrap, false);
-            MotionFx.setVisibleAnimated(controlCard, dtboRebootBanner, false);
+            MotionFx.setVisibleAnimated(controlCard, dtboHintText, true, firstStatusRendered);
+            MotionFx.setVisibleAnimated(controlCard, dtboErrTools, false, firstStatusRendered);
+            MotionFx.setVisibleAnimated(controlCard, dtboNormalWrap, false, firstStatusRendered);
+            MotionFx.setVisibleAnimated(controlCard, dtboRebootBanner, false, firstStatusRendered);
             dtboFullBtn.setEnabled(false);
             dtboPatchBtn.setEnabled(false);
             if (dtboModeChips != null) dtboModeChips.select(-1, pal.card, true);
@@ -3593,10 +3625,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             dtboSlotBadge.setText("不可写入");
             dtboHintText.setText(!isEmpty(dtboReadError) ? dtboReadError : "DTBO 状态未读取，请重新校验。");
             dtboHintText.setTextColor(pal.amber);
-            MotionFx.setVisibleAnimated(controlCard, dtboHintText, true);
-            MotionFx.setVisibleAnimated(controlCard, dtboErrTools, true);
-            MotionFx.setVisibleAnimated(controlCard, dtboNormalWrap, false);
-            MotionFx.setVisibleAnimated(controlCard, dtboRebootBanner, false);
+            MotionFx.setVisibleAnimated(controlCard, dtboHintText, true, firstStatusRendered);
+            MotionFx.setVisibleAnimated(controlCard, dtboErrTools, true, firstStatusRendered);
+            MotionFx.setVisibleAnimated(controlCard, dtboNormalWrap, false, firstStatusRendered);
+            MotionFx.setVisibleAnimated(controlCard, dtboRebootBanner, false, firstStatusRendered);
             if (dtboModeChips != null) dtboModeChips.select(-1, pal.card, true);
             styleDtboModeChip(dtboFullBtn, false, false);
             styleDtboModeChip(dtboPatchBtn, false, false);
@@ -3621,9 +3653,9 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             ctlStatusText.setText("待重启生效");
             ctlStatusText.setTextColor(pal.amber);
             dtboRebootText.setText(isEmpty(dtboPendingTargetLabel) ? "已写入，重启后生效" : dtboPendingTargetLabel);
-            MotionFx.setVisibleAnimated(controlCard, dtboRebootBanner, true);
+            MotionFx.setVisibleAnimated(controlCard, dtboRebootBanner, true, firstStatusRendered);
         } else {
-            MotionFx.setVisibleAnimated(controlCard, dtboRebootBanner, false);
+            MotionFx.setVisibleAnimated(controlCard, dtboRebootBanner, false, firstStatusRendered);
             if (!st.valid || "error".equals(st.mode)) {
                 ctlTitleIcon.setColor(pal.amber);
                 ctlStatusText.setText("校验异常");
@@ -3643,20 +3675,20 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         if (!st.valid || "error".equals(st.mode)) {
             dtboHintText.setText(hint);
             dtboHintText.setTextColor(pal.amber);
-            MotionFx.setVisibleAnimated(controlCard, dtboHintText, true);
-            MotionFx.setVisibleAnimated(controlCard, dtboErrTools, true);
-            MotionFx.setVisibleAnimated(controlCard, dtboNormalWrap, false);
+            MotionFx.setVisibleAnimated(controlCard, dtboHintText, true, firstStatusRendered);
+            MotionFx.setVisibleAnimated(controlCard, dtboErrTools, true, firstStatusRendered);
+            MotionFx.setVisibleAnimated(controlCard, dtboNormalWrap, false, firstStatusRendered);
             return;
         }
 
-        MotionFx.setVisibleAnimated(controlCard, dtboErrTools, false);
-        MotionFx.setVisibleAnimated(controlCard, dtboNormalWrap, true);
+        MotionFx.setVisibleAnimated(controlCard, dtboErrTools, false, firstStatusRendered);
+        MotionFx.setVisibleAnimated(controlCard, dtboNormalWrap, true, firstStatusRendered);
         if (!isEmpty(hint)) {
             dtboHintText.setText(hint);
             dtboHintText.setTextColor(pal.muted);
-            MotionFx.setVisibleAnimated(controlCard, dtboHintText, true);
+            MotionFx.setVisibleAnimated(controlCard, dtboHintText, true, firstStatusRendered);
         } else {
-            MotionFx.setVisibleAnimated(controlCard, dtboHintText, false);
+            MotionFx.setVisibleAnimated(controlCard, dtboHintText, false, firstStatusRendered);
         }
 
         styleTile(dtboBtn0, "stock".equals(st.profile), !locked && st.canProfile("stock"));
@@ -3676,10 +3708,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     }
 
     private void renderStatus(Map<String, String> d, boolean viaDaemon) {
-        renderStatus(d, viaDaemon, false);
-    }
-
-    private void renderStatus(Map<String, String> d, boolean viaDaemon, boolean freshSample) {
         boolean enteringFromDisconnected = lastWasDisconnectedVisible;
         lastDisconnected = false;
         lastWasDisconnectedVisible = false;
@@ -3792,10 +3820,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         meterWattsVal.setText(!Double.isNaN(pW) ? String.format(Locale.US, "%.2f", pW) : "—");
 
         String usbSummary = t.wireless ? "无线输入" : "USB 输入 —";
-        if (charging && !t.wireless && !Double.isNaN(usbV) && usbV > 3.5) {
-            if (!Double.isNaN(usbA) && usbA > 0.05) {
+        if ((charging || (t.statusFull && t.pluggedOnline)) && !t.wireless && !Double.isNaN(usbV) && usbV > 3.5) {
+            if (charging && !Double.isNaN(usbA) && usbA > 0.05) {
                 usbSummary = String.format(Locale.US, "USB 输入 %.2f V · %.2f A", usbV, usbA);
-            } else if (!Double.isNaN(pW) && pW > 0.5) {
+            } else if (charging && !Double.isNaN(pW) && pW > 0.5) {
                 usbSummary = String.format(Locale.US, "USB 输入 %.2f V · %.2f A", usbV, pW / usbV);
             } else {
                 usbSummary = String.format(Locale.US, "USB 输入 %.2f V", usbV);
@@ -3818,11 +3846,6 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             meterCurrVal.setText("—");
         }
 
-        if (freshSample && scopeStore != null) {
-            scopeStore.recordSample(System.currentTimeMillis(), t.signedCurrentA, pW, displayBattV, t.usbVSample,
-                    t.tempC, socInt, charging, protoLabel, t.activeProfileTag, t.usbPSample, t.cellVSample,
-                    t.pluggedOnline, t.statusFull);
-        }
         if (telemetryScope != null) {
             telemetryScope.refreshFromStore();
         }
@@ -3853,16 +3876,16 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                     ctlStatusText.setTextColor(pal.amber);
                     ctlNotice.setText("当前已运行 DTBO 模式，请先恢复原厂 DTBO 并重启后再用动态模式。");
                     ctlNotice.setTextColor(pal.muted);
-                    MotionFx.setVisibleAnimated(controlCard, ctlNotice, true);
-                    MotionFx.setVisibleAnimated(controlCard, ctlBody, false);
+                    MotionFx.setVisibleAnimated(controlCard, ctlNotice, true, firstStatusRendered);
+                    MotionFx.setVisibleAnimated(controlCard, ctlBody, false, firstStatusRendered);
                     if (capDtbo) {
                         ctlActionBtn.setText("前往 DTBO 模式恢复原厂");
                         ctlActionBtn.setTextColor(pal.accent);
                         ctlActionBtn.setBackground(roundedBox(pal.tint, 12));
                         ctlActionBtn.setOnClickListener(v -> switchEngineTab(true));
-                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, true);
+                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, true, firstStatusRendered);
                     } else {
-                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, false);
+                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, false, firstStatusRendered);
                     }
                 } else if (!koOk) {
                     ctlTitleIcon.setColor(pal.amber);
@@ -3871,35 +3894,35 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                     String baseMsg = !isEmpty(incompatReason) ? incompatReason : "当前固件或内核暂未适配动态模式。";
                     ctlNotice.setText(capDtbo ? (baseMsg + " 可切换至 DTBO 补丁模式尝试。") : baseMsg);
                     ctlNotice.setTextColor(pal.muted);
-                    MotionFx.setVisibleAnimated(controlCard, ctlNotice, true);
-                    MotionFx.setVisibleAnimated(controlCard, ctlBody, false);
+                    MotionFx.setVisibleAnimated(controlCard, ctlNotice, true, firstStatusRendered);
+                    MotionFx.setVisibleAnimated(controlCard, ctlBody, false, firstStatusRendered);
                     if (capDtbo) {
                         ctlActionBtn.setText("切换到 DTBO 模式");
                         ctlActionBtn.setTextColor(pal.accent);
                         ctlActionBtn.setBackground(roundedBox(pal.tint, 12));
                         ctlActionBtn.setOnClickListener(v -> switchEngineTab(true));
-                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, true);
+                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, true, firstStatusRendered);
                     } else {
-                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, false);
+                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, false, firstStatusRendered);
                     }
                 } else {
-                    MotionFx.setVisibleAnimated(controlCard, ctlBody, true);
+                    MotionFx.setVisibleAnimated(controlCard, ctlBody, true, firstStatusRendered);
                     if (fuseTripped) {
                         ctlTitleIcon.setColor(pal.danger);
                         ctlStatusText.setText("已熔断");
                         ctlStatusText.setTextColor(pal.danger);
                         ctlNotice.setText("上次开机加载未完成，已自动熔断并关闭开机自启。");
                         ctlNotice.setTextColor(pal.danger);
-                        MotionFx.setVisibleAnimated(controlCard, ctlNotice, true);
+                        MotionFx.setVisibleAnimated(controlCard, ctlNotice, true, firstStatusRendered);
                         ctlActionBtn.setText("清除熔断标记");
                         ctlActionBtn.setTextColor(pal.danger);
                         ctlActionBtn.setBackground(roundedBox(pal.dangerBg, 12));
                         ctlActionBtn.setOnClickListener(v -> runMutation("clear_fuse", "", "", "已清除开机熔断标记"));
-                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, true);
+                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, true, firstStatusRendered);
                     } else {
                         ctlTitleIcon.setColor(crossChannelLocked ? pal.amber : pal.accent);
-                        MotionFx.setVisibleAnimated(controlCard, ctlNotice, false);
-                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, false);
+                        MotionFx.setVisibleAnimated(controlCard, ctlNotice, false, firstStatusRendered);
+                        MotionFx.setVisibleAnimated(controlCard, ctlActionBtn, false, firstStatusRendered);
                     }
 
                     if ("discrete".equals(powerMode)) {
@@ -4049,7 +4072,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                                       boolean bootDeferred, int configW) {
         if (koName == null || koName.isEmpty()) {
             setDriverStatusMeta("通用监测模式", pal.muted, null);
-            MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false);
+            MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false, firstStatusRendered);
             return;
         }
 
@@ -4065,7 +4088,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                         "切换通道", this::showChannelDialog);
             } else {
                 setDriverStatusMeta("未加载 · KSU 模块旧版", pal.muted, null);
-                MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false);
+                MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false, firstStatusRendered);
             }
             return;
         }
@@ -4102,7 +4125,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             } else {
                 String readyRev = expRev > 1 ? (" (r" + expRev + ")") : "";
                 setDriverStatusMeta("未加载 · " + wantChan + " 最新就绪" + readyRev, pal.muted, null);
-                MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false);
+                MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false, firstStatusRendered);
             }
             return;
         }
@@ -4111,7 +4134,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
 
         if (isLatest && chanMatch) {
             setDriverStatusMeta(srcText + " · 最新" + revTag, pal.green, null);
-            MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false);
+            MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false, firstStatusRendered);
             return;
         }
 
@@ -4155,7 +4178,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private void showKoBanner(boolean allowShow, boolean danger, String msg, String btnLabel, Runnable onClick) {
         if (koRebootBanner == null) return;
         if (!allowShow) {
-            MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false);
+            MotionFx.setVisibleAnimated(controlCard, koRebootBanner, false, firstStatusRendered);
             return;
         }
         if (danger) {
@@ -4235,10 +4258,18 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 msg.append(String.format(Locale.US, "单电芯电压偏低（%.3fV，请尽快充电避免过放）", minC));
             }
             cellAlertText.setText(msg.toString());
-            MotionFx.setVisibleAnimated(meterCard, cellAlertText, true);
+            MotionFx.setVisibleAnimated(meterCard, cellAlertText, true, firstStatusRendered);
         } else {
-            MotionFx.setVisibleAnimated(meterCard, cellAlertText, false);
+            MotionFx.setVisibleAnimated(meterCard, cellAlertText, false, firstStatusRendered);
         }
+    }
+
+    private void recordFreshSampleBg(Context appCtx, Map<String, String> data) {
+        if (scopeStore == null || data == null || data.isEmpty()) return;
+        OplusProtocolHelper.Telemetry t = OplusProtocolHelper.parse(appCtx, data);
+        scopeStore.recordSample(System.currentTimeMillis(), t.signedCurrentA, t.powerW, t.displayBattV,
+                t.usbVSample, t.tempC, t.soc, t.charging, t.protocolLabel, t.activeProfileTag,
+                t.usbPSample, t.cellVSample, t.pluggedOnline, t.statusFull);
     }
 
     private void fetchStatus(boolean silent) {
@@ -4247,6 +4278,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         executor.execute(() -> {
             if (mySeq != stateSeq.get()) return;
             RootShell.Result res = RootShell.callCtl(appCtx, "status", "");
+            Map<String, String> parsed = (res.code == 0) ? RootShell.parseKv(res.stdout) : null;
+            if (parsed != null && !parsed.isEmpty() && mySeq == stateSeq.get()) {
+                recordFreshSampleBg(appCtx, parsed);
+            }
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (mySeq != stateSeq.get()) return;
@@ -4260,10 +4295,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                     }
                     return;
                 }
-                Map<String, String> data = RootShell.parseKv(res.stdout);
+                Map<String, String> data = parsed != null ? parsed : RootShell.parseKv(res.stdout);
                 lastStatus = data;
                 lastViaDaemon = res.viaDaemon;
-                renderStatus(data, res.viaDaemon, true);
+                renderStatus(data, res.viaDaemon);
             });
         });
     }
@@ -4308,6 +4343,11 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         executor.execute(() -> {
             RootShell.Result res = RootShell.callCtl(appCtx, action, arg1, arg2);
             RootShell.Result stRes = RootShell.callCtl(appCtx, "status", "");
+            Map<String, String> stData = (stRes != null && stRes.code == 0)
+                    ? RootShell.parseKv(stRes.stdout) : null;
+            if (stData != null && !stData.isEmpty() && mySeq == stateSeq.get()) {
+                recordFreshSampleBg(appCtx, stData);
+            }
             final RootShell.Result logRes = dialogLogOutput != null ? RootShell.callCtl(appCtx, "logs", "") : null;
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
@@ -4324,11 +4364,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 if (mySeq == stateSeq.get() && stRes != null) {
                     if (stRes.code == RootShell.ERR_ROOT_DENIED || stRes.code == RootShell.ERR_CHANNEL_UNAVAILABLE) {
                         renderDisconnected(true, stRes.stderr.trim());
-                    } else if (stRes.code == 0) {
-                        Map<String, String> data = RootShell.parseKv(stRes.stdout);
-                        lastStatus = data;
+                    } else if (stData != null) {
+                        lastStatus = stData;
                         lastViaDaemon = stRes.viaDaemon;
-                        renderStatus(data, stRes.viaDaemon, true);
+                        renderStatus(stData, stRes.viaDaemon);
                     }
                 }
                 if (logRes != null) {
@@ -5202,7 +5241,16 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         public void onSelectThemeMode(int mode) {
             if (ThemePalette.getThemeMode(act) == mode) return;
             ThemePalette.setThemeMode(act, mode);
-            act.rebuildAndRebindUi();
+            if (act.settingsTabView != null && MotionFx.animatorsEnabled()) {
+                act.settingsTabView.animateThemeSelection(mode);
+                act.mainHandler.postDelayed(() -> {
+                    if (!act.isFinishing() && !act.isDestroyed()) {
+                        act.rebuildAndRebindUi();
+                    }
+                }, 145L);
+            } else {
+                act.rebuildAndRebindUi();
+            }
         }
 
         @Override

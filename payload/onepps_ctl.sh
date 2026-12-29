@@ -20,7 +20,7 @@ PJX_KSU_MOD_DIR="/data/adb/modules/PJX110_PPS_KSU"
 PJX_KSU_STATE_DIR="/data/adb/PJX110_PPS_KSU"
 OPD_KSU_MOD_DIR="/data/adb/modules/opd2407_pps"
 OPD_KSU_STATE_DIR="/data/adb/opd2407_pps"
-STATIC_CACHE_FILE="/dev/.onepps_static_cache_v1"
+STATIC_CACHE_FILE="/dev/.onepps_static_cache_v2"
 
 CR="$(printf '\r')"
 
@@ -122,12 +122,12 @@ load_static_cache() {
         C_DESIGN)  C_DESIGN="$_cv" ;;
       esac
     done < "$STATIC_CACHE_FILE"
-    if [ "$C_VER" = "1" ] && [ -n "$C_ADAPTER" ] && [ -n "$C_KVER" ]; then
+    if [ "$C_VER" = "2" ] && [ -n "$C_ADAPTER" ] && [ -n "$C_KVER" ]; then
       return 0
     fi
   fi
 
-  C_VER="1"
+  C_VER="2"
   C_ADAPTER="$(detect_adapter_uncached)"
   C_MODEL="$(getprop ro.product.model 2>/dev/null)"
   C_DEV="$(getprop ro.product.device 2>/dev/null)"
@@ -142,16 +142,45 @@ load_static_cache() {
     case "$_cfd" in ''|*[!0-9]*) ;; *) [ "$_cfd" -gt 50000 ] && C_DESIGN="$((_cfd / 1000))" || C_DESIGN="$_cfd" ;; esac
   fi
 
-  _ctmp="${STATIC_CACHE_FILE}.tmp.$$"
-  if (umask 022; printf 'C_VER=1\nC_ADAPTER=%s\nC_MODEL=%s\nC_DEV=%s\nC_BUILD=%s\nC_OTA=%s\nC_KVER=%s\nC_BTYPE=%s\nC_DESIGN=%s\n' \
-      "$C_ADAPTER" "$C_MODEL" "$C_DEV" "$C_BUILD" "$C_OTA" "$C_KVER" "$C_BTYPE" "$C_DESIGN" > "$_ctmp" 2>/dev/null); then
-    mv -f "$_ctmp" "$STATIC_CACHE_FILE" 2>/dev/null || rm -f "$_ctmp" 2>/dev/null || true
+  # Only persist cache once boot_completed=1 AND oplus battery nodes (if present) have settled,
+  # preventing early-boot service.d invocations from poisoning C_BTYPE / C_DESIGN for the whole boot.
+  _allow_write=0
+  if [ "${ONEPPS_NO_CACHE_WRITE:-0}" != "1" ] && [ -n "$C_ADAPTER" ] && [ -n "$C_KVER" ]; then
+    if [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
+      if [ ! -d /sys/class/oplus_chg/battery ] || [ -n "$C_DESIGN" ] || [ -n "$C_BTYPE" ]; then
+        _allow_write=1
+      fi
+    fi
+  fi
+  if [ "$_allow_write" = "1" ]; then
+    _ctmp="${STATIC_CACHE_FILE}.tmp.$$"
+    if (umask 022; printf 'C_VER=2\nC_ADAPTER=%s\nC_MODEL=%s\nC_DEV=%s\nC_BUILD=%s\nC_OTA=%s\nC_KVER=%s\nC_BTYPE=%s\nC_DESIGN=%s\n' \
+        "$C_ADAPTER" "$C_MODEL" "$C_DEV" "$C_BUILD" "$C_OTA" "$C_KVER" "$C_BTYPE" "$C_DESIGN" > "$_ctmp" 2>/dev/null); then
+      mv -f "$_ctmp" "$STATIC_CACHE_FILE" 2>/dev/null || rm -f "$_ctmp" 2>/dev/null || true
+    fi
   fi
 }
 
+detect_adapter_ro() {
+  if [ -r "$STATIC_CACHE_FILE" ] && [ ! -L "$STATIC_CACHE_FILE" ]; then
+    _ro_v=""; _ro_a=""
+    while IFS='=' read -r _ck _cv; do
+      _cv="${_cv%"$CR"}"
+      case "$_ck" in
+        C_VER)     _ro_v="$_cv" ;;
+        C_ADAPTER) _ro_a="$_cv" ;;
+      esac
+    done < "$STATIC_CACHE_FILE"
+    if [ "$_ro_v" = "2" ] && [ -n "$_ro_a" ]; then
+      printf '%s\n' "$_ro_a"
+      return 0
+    fi
+  fi
+  detect_adapter_uncached
+}
+
 detect_adapter() {
-  load_static_cache
-  printf '%s\n' "$C_ADAPTER"
+  detect_adapter_ro
 }
 
 # ---- Channel-Aware Standalone Boot Hook & Mutual-Exclusion Helpers ----
@@ -287,6 +316,7 @@ disable_ufcs_conf_boot() {
 disable_opd_conf_boot() {
   _cfg="$1"
   _force_create="${2:-0}"
+  _fallback_cfg="${3:-}"
   _w="55"; _a=""; _bs="0"
   if [ -f "$_cfg" ] && [ ! -L "$_cfg" ]; then
     _w="$(sed -n 's/^PPS_MAX_W=//p' "$_cfg" 2>/dev/null | head -n 1 | tr -d '\r')"
@@ -294,6 +324,15 @@ disable_opd_conf_boot() {
     _bs="$(sed -n 's/^BOOST=//p' "$_cfg" 2>/dev/null | head -n 1 | tr -d '\r')"
     [ "$_a" = "1" ] || return 1
   elif [ "$_force_create" = "1" ]; then
+    # Preserve any existing module-dir PPS_MAX_W / BOOST settings before writing AUTO_START=0
+    if [ -n "$_fallback_cfg" ] && [ -f "$_fallback_cfg" ] && [ ! -L "$_fallback_cfg" ]; then
+      _fw="$(sed -n 's/^PPS_MAX_W=//p' "$_fallback_cfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+      _fa="$(sed -n 's/^AUTO_START=//p' "$_fallback_cfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+      _fbs="$(sed -n 's/^BOOST=//p' "$_fallback_cfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+      [ -n "$_fw" ] && _w="$_fw"
+      [ -n "$_fbs" ] && _bs="$_fbs"
+      [ "$_fa" = "0" ] && return 1
+    fi
     # OPD2407 KSU module defaults AUTO_START=1 when config.sh does not exist yet
     _a="1"
   else
@@ -331,7 +370,7 @@ disable_ksu_autoboot() {
   # 2. OPD2407-PPS KSU module boot autostart (config.sh + module mirror + ufcs.conf + watch)
   _opd_force=0
   opd2407_ksu_installed_active && _opd_force=1
-  if disable_opd_conf_boot "$OPD_KSU_STATE_DIR/config.sh" "$_opd_force"; then
+  if disable_opd_conf_boot "$OPD_KSU_STATE_DIR/config.sh" "$_opd_force" "$OPD_KSU_MOD_DIR/config.sh"; then
     KSU_BOOT_DISABLED=1
     if [ -d "$OPD_KSU_MOD_DIR" ]; then
       cp -f "$OPD_KSU_STATE_DIR/config.sh" "$OPD_KSU_MOD_DIR/config.sh" 2>/dev/null || true
@@ -855,34 +894,47 @@ handle_opd2407() {
   _ctl="$(opd2407_ctl_path)"
   case "$_act" in
     status)
-      kv adapter opd2407
-      kv device_name "一加平板 · OPD2407"
-      kv cap_pps 1
-      kv cap_power_mode slider
-      kv cap_power_min 18
-      kv cap_power_max 55
-      kv cap_power_presets "33,45,55"
-      kv cap_boost_max 1
-      kv cap_pps_first 0
-      kv cap_dual_cell 0
-      kv cap_dtbo 0
-      kv ko_name "opd2407_pps_cpa.ko"
-      kv dtbo_active 0
-      _raw="$(/system/bin/sh "$_ctl" status 2>/dev/null)"
-      printf '%s\n' "$_raw" | grep -v -E '^(adapter|device_name|cap_|ko_name|dtbo_active)='
-      _boost_live=0
-      _loaded="$(printf '%s\n' "$_raw" | sed -n 's/^loaded=//p' | head -n 1)"
-      _bp="$(printf '%s\n' "$_raw" | sed -n 's/^boost_param=//p' | head -n 1)"
-      _ba="$(printf '%s\n' "$_raw" | sed -n 's/^boost_active=//p' | head -n 1)"
-      _bc="$(printf '%s\n' "$_raw" | sed -n 's/^boost=//p' | head -n 1)"
-      if [ "$_loaded" = "1" ] && [ "$_bp" = "1" ] && { [ "$_ba" = "1" ] || [ "$_bc" = "1" ]; }; then
-        _boost_live=1
+      printf 'adapter=opd2407\ndevice_name=一加平板 · OPD2407\ncap_pps=1\ncap_power_mode=slider\ncap_power_min=18\ncap_power_max=55\ncap_power_presets=33,45,55\ncap_boost_max=1\ncap_pps_first=0\ncap_dual_cell=0\ncap_dtbo=0\nko_name=opd2407_pps_cpa.ko\ndtbo_active=0\n'
+      if ! opd2407_ksu_active; then
+        # Zero-fork in-process status path for standalone OPD2407
+        ONEPPS_INPROC_MODDIR="$ONEPPS_DIR/devices/opd2407"
+        ONEPPS_OPD_STATUS_INPROC=1
+        set -- status
+        # shellcheck disable=SC1090
+        . "$ONEPPS_DIR/devices/opd2407/ctl.sh"
+        _boost_live=0
+        if [ "${OPD_ST_LOADED:-0}" = "1" ] && [ "${OPD_ST_BOOST_PARAM:-0}" = "1" ] && { [ "${OPD_ST_BOOST_ACTIVE:-0}" = "1" ] || [ "${OPD_ST_BOOST:-0}" = "1" ]; }; then
+          _boost_live=1
+        fi
+        printf 'active_boost=%s\npps_first=0\nmatched_firmware=%s\nhardware_tested=1\n' "$_boost_live" "${OPD_ST_KVER%%-*}"
+      else
+        _loaded=""; _bp=""; _ba=""; _bc=""; _kver=""
+        _raw="$(/system/bin/sh "$_ctl" status 2>/dev/null)"
+        _rem="${_raw}
+"
+        while [ -n "$_rem" ]; do
+          _ln="${_rem%%
+*}"
+          _rem="${_rem#*
+}"
+          _ln="${_ln%"$CR"}"
+          [ -n "$_ln" ] || continue
+          case "$_ln" in
+            adapter=*|device_name=*|cap_*=*|ko_name=*|dtbo_active=*) continue ;;
+            loaded=*)       _loaded="${_ln#loaded=}" ;;
+            boost_param=*)  _bp="${_ln#boost_param=}" ;;
+            boost_active=*) _ba="${_ln#boost_active=}" ;;
+            boost=*)        _bc="${_ln#boost=}" ;;
+            kver=*)         _kver="${_ln#kver=}" ;;
+          esac
+          printf '%s\n' "$_ln"
+        done
+        _boost_live=0
+        if [ "$_loaded" = "1" ] && [ "$_bp" = "1" ] && { [ "$_ba" = "1" ] || [ "$_bc" = "1" ]; }; then
+          _boost_live=1
+        fi
+        printf 'active_boost=%s\npps_first=0\nmatched_firmware=%s\nhardware_tested=1\n' "$_boost_live" "${_kver%%-*}"
       fi
-      kv active_boost "$_boost_live"
-      kv pps_first 0
-      _kver="$(printf '%s\n' "$_raw" | sed -n 's/^kver=//p' | head -n 1)"
-      kv matched_firmware "${_kver%%-*}"
-      kv hardware_tested 1
       ufcs_snapshot_emit opd2407
       ;;
     apply)        /system/bin/sh "$_ctl" apply "$_arg1" ;;
@@ -1060,16 +1112,19 @@ if [ "$ACTION" = "sync_channel" ]; then
   exit $?
 fi
 
-if [ "$ACTION" = "boot_run" ] && [ -z "${ONEPPS_FORCE_STANDALONE:-}" ] && [ -z "${ONEPPS_FORCE_KSU:-}" ]; then
-  _saved_chan="$(read_saved_channel_mode)"
-  case "$_saved_chan" in
-    ksu)  exit 0 ;;
-    root) export ONEPPS_FORCE_STANDALONE=1 ;;
-  esac
+if [ "$ACTION" = "boot_run" ]; then
+  if [ -z "${ONEPPS_FORCE_STANDALONE:-}" ] && [ -z "${ONEPPS_FORCE_KSU:-}" ]; then
+    _saved_chan="$(read_saved_channel_mode)"
+    case "$_saved_chan" in
+      ksu)  exit 0 ;;
+      root) export ONEPPS_FORCE_STANDALONE=1 ;;
+    esac
+  fi
+  ADAPTER="$(detect_adapter_ro)"
+else
+  load_static_cache
+  ADAPTER="$C_ADAPTER"
 fi
-
-load_static_cache
-ADAPTER="$C_ADAPTER"
 case "$ADAPTER" in
   pjx110)  handle_pjx110 "$ACTION" "$ARG1" "$ARG2" ;;
   opd2407) handle_opd2407 "$ACTION" "$ARG1" "$ARG2" ;;

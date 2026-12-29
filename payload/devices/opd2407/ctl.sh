@@ -4,7 +4,7 @@
 # (NEVER mutates /data/adb/opd2407_pps/ or KSU module config.sh).
 # Zero partition flashing; 4-layer anti-brick boot protection + SHA-256 verification.
 
-MODDIR="${0%/*}"
+MODDIR="${ONEPPS_INPROC_MODDIR:-${0%/*}}"
 SHARED_ONEPPS_DIR="/data/adb/onepps"
 CHANNEL_MODE_FILE="$SHARED_ONEPPS_DIR/channel_mode"
 KSU_STATE_DIR="/data/adb/opd2407_pps"
@@ -15,6 +15,8 @@ SERVICE_DIR="/data/adb/service.d"
 SERVICE_HOOK="$SERVICE_DIR/onepps_boot.sh"
 LEGACY_OPD_HOOK="$SERVICE_DIR/opd2407_pps_boot.sh"
 KO_META_FILE="/dev/.onepps_opd2407_ko_meta"
+OPD_KO_CACHE="/dev/.onepps_opd2407_ko_cache_v1"
+OPD_STATIC_CACHE="/dev/.onepps_static_cache_v2"
 MODULE_NAME="opd2407_pps_cpa"
 
 BOOT_SETTLE_SEC=15
@@ -26,6 +28,15 @@ BOOST=0
 
 [ -n "${CR:-}" ] || CR="$(printf '\r')"
 
+read_var() {
+  _rv=""
+  if [ -r "$2" ]; then
+    IFS= read -r _rv < "$2" 2>/dev/null || true
+    _rv="${_rv%"$CR"}"
+  fi
+  eval "$1=\$_rv"
+}
+
 read_node() {
   _rv=""
   if [ -r "$1" ]; then
@@ -33,6 +44,19 @@ read_node() {
     _rv="${_rv%"$CR"}"
   fi
   printf '%s\n' "$_rv"
+}
+
+extract_bracket_var() {
+  case "$2" in
+    *'['*']'*)
+      _eb="${2#*'['}"
+      _eb="${_eb%%']'*}"
+      ;;
+    *)
+      _eb=""
+      ;;
+  esac
+  eval "$1=\$_eb"
 }
 
 read_saved_channel_mode() {
@@ -183,7 +207,46 @@ disable_ksu_opd_autostart_only() {
 }
 
 is_loaded() {
-  grep -q "^${MODULE_NAME} " /proc/modules 2>/dev/null
+  if [ -d "/sys/module/${MODULE_NAME}" ]; then
+    return 0
+  fi
+  if [ -r /proc/modules ]; then
+    while IFS=' ' read -r _mn _mrest; do
+      [ "$_mn" = "$MODULE_NAME" ] && return 0
+    done < /proc/modules
+  fi
+  return 1
+}
+
+read_ko_meta_source() {
+  _ms=""
+  if [ -r "$KO_META_FILE" ] && [ ! -L "$KO_META_FILE" ]; then
+    while IFS='=' read -r _mk _mv; do
+      _mv="${_mv%"$CR"}"
+      if [ "$_mk" = "source" ]; then
+        _ms="$_mv"
+        break
+      fi
+    done < "$KO_META_FILE"
+  fi
+  case "$_ms" in ksu|apk) printf '%s\n' "$_ms" ;; *) printf 'legacy\n' ;; esac
+}
+
+opd_cross_channel_guard() {
+  is_loaded || return 0
+  _msrc="$(read_ko_meta_source)"
+  if ksu_module_active; then
+    if [ "$_msrc" = "apk" ]; then
+      echo "当前内存仍运行 APK 独立驱动，请先点击「应用设置」热切换或切回「独立 Root」" >&2
+      return 1
+    fi
+  else
+    if [ "$_msrc" = "ksu" ]; then
+      echo "当前内存仍运行 KSU 模块驱动，为避免影响模块，请点击「应用设置」热切换或切回「KSU 联动」" >&2
+      return 1
+    fi
+  fi
+  return 0
 }
 
 record_ko_meta() {
@@ -321,11 +384,61 @@ set_cooldown_force() {
 
 cmd_status() {
   load_cfg
-  KVER="$(uname -r)"
+
+  # Reuse boot-scoped static cache if available (zero getprop/uname forks on warm path)
+  MODEL=""; DEVICE=""; BUILD_VER=""; KVER=""
+  if [ -r "$OPD_STATIC_CACHE" ] && [ ! -L "$OPD_STATIC_CACHE" ]; then
+    _sc_v=""
+    while IFS='=' read -r _sk _sv; do
+      _sv="${_sv%"$CR"}"
+      case "$_sk" in
+        C_VER)   _sc_v="$_sv" ;;
+        C_MODEL) MODEL="$_sv" ;;
+        C_DEV)   DEVICE="$_sv" ;;
+        C_BUILD) BUILD_VER="$_sv" ;;
+        C_KVER)  KVER="$_sv" ;;
+      esac
+    done < "$OPD_STATIC_CACHE"
+    [ "$_sc_v" = "2" ] || { MODEL=""; DEVICE=""; BUILD_VER=""; KVER=""; }
+  fi
+  [ -n "$KVER" ] || KVER="$(uname -r 2>/dev/null)"
+  [ -n "$MODEL" ] || MODEL="$(getprop ro.product.model 2>/dev/null)"
+  [ -n "$DEVICE" ] || DEVICE="$(getprop ro.product.device 2>/dev/null)"
+  [ -n "$BUILD_VER" ] || BUILD_VER="$(getprop ro.build.display.id 2>/dev/null)"
+
   KO_FILE="$MODDIR/ko/${KVER}/${MODULE_NAME}.ko"
   KO_OK=0
-  if verify_ko_hash "$KVER" "$KO_FILE"; then
-    KO_OK=1
+  _disk_sha=""
+  read_var _apk_stamp "$SHARED_ONEPPS_DIR/.apk_ver"
+  _ko_key="1|${KVER}|${_apk_stamp}|${MODDIR}"
+  _ko_hit=0
+  if [ -r "$OPD_KO_CACHE" ] && [ ! -L "$OPD_KO_CACHE" ]; then
+    _kc_key=""; _kc_ok=""; _kc_sha=""
+    while IFS='=' read -r _kk _kv; do
+      _kv="${_kv%"$CR"}"
+      case "$_kk" in
+        KEY) _kc_key="$_kv" ;;
+        OK)  _kc_ok="$_kv" ;;
+        SHA) _kc_sha="$_kv" ;;
+      esac
+    done < "$OPD_KO_CACHE"
+    if [ "$_kc_key" = "$_ko_key" ] && [ "$_kc_ok" = "1" ] && [ -f "$KO_FILE" ]; then
+      KO_OK=1
+      _disk_sha="$_kc_sha"
+      _ko_hit=1
+    fi
+  fi
+  if [ "$_ko_hit" != "1" ]; then
+    if verify_ko_hash "$KVER" "$KO_FILE"; then
+      KO_OK=1
+      if [ -f "$KO_FILE" ] && command -v sha256sum >/dev/null 2>&1; then
+        _disk_sha="$(sha256sum "$KO_FILE" 2>/dev/null | awk '{print tolower($1)}')"
+      fi
+      _ktmp="${OPD_KO_CACHE}.tmp.$$"
+      if (umask 022; printf 'KEY=%s\nOK=1\nSHA=%s\n' "$_ko_key" "$_disk_sha" > "$_ktmp" 2>/dev/null); then
+        mv -f "$_ktmp" "$OPD_KO_CACHE" 2>/dev/null || rm -f "$_ktmp" 2>/dev/null || true
+      fi
+    fi
   fi
 
   LOADED=0
@@ -335,110 +448,95 @@ cmd_status() {
   LED_FILTER_OK=0
   if is_loaded; then
     LOADED=1
-    ACTIVE_W="$(read_node "/sys/module/${MODULE_NAME}/parameters/pps_max_w")"
-    BOOST_PARAM="$(read_node "/sys/module/${MODULE_NAME}/parameters/boost")"
-    BOOST_ACTIVE="$(read_node "/sys/module/${MODULE_NAME}/parameters/boost_active")"
-    LED_FILTER_OK="$(read_node "/sys/module/${MODULE_NAME}/parameters/led_filter_ok")"
+    read_var ACTIVE_W "/sys/module/${MODULE_NAME}/parameters/pps_max_w"
+    read_var BOOST_PARAM "/sys/module/${MODULE_NAME}/parameters/boost"
+    read_var BOOST_ACTIVE "/sys/module/${MODULE_NAME}/parameters/boost_active"
+    read_var LED_FILTER_OK "/sys/module/${MODULE_NAME}/parameters/led_filter_ok"
   fi
 
   FUSE_TRIPPED=0
   FUSE_REASON=""
   if [ -f "$TRIPPED_FILE" ]; then
     FUSE_TRIPPED=1
-    FUSE_REASON="$(head -n 1 "$TRIPPED_FILE" 2>/dev/null | tr -d '\r')"
+    read_var FUSE_REASON "$TRIPPED_FILE"
   fi
 
-  RUN_MODE="$(get_run_mode)"
+  RUN_MODE="apk_standalone"
   MOD_ACTIVE=0
   MOD_VERSION=""
   if ksu_module_active; then
+    RUN_MODE="ksu_linked"
     MOD_ACTIVE=1
     if [ -r "$KSU_MOD_DIR/module.prop" ]; then
-      MOD_VERSION="$(sed -n 's/^version=//p' "$KSU_MOD_DIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')"
+      while IFS='=' read -r _mk _mv; do
+        if [ "$_mk" = "version" ]; then
+          MOD_VERSION="${_mv%"$CR"}"
+          break
+        fi
+      done < "$KSU_MOD_DIR/module.prop"
     fi
   fi
+
   COOLDOWN_VAL=""
   COOLDOWN_VOTER=""
   if [ -r /proc/oplus-votable/COOL_DOWN/status ]; then
-    CD_LINE="$(grep 'effective=' /proc/oplus-votable/COOL_DOWN/status 2>/dev/null | head -n 1 | tr -d '\r')"
-    COOLDOWN_VOTER="$(printf '%s\n' "$CD_LINE" | sed -n 's/.*effective=\([^ ]*\).*/\1/p')"
-    COOLDOWN_VAL="$(printf '%s\n' "$CD_LINE" | sed -n 's/.*v=\([-0-9]*\).*/\1/p')"
+    while IFS= read -r _cd_ln; do
+      _cd_ln="${_cd_ln%"$CR"}"
+      case "$_cd_ln" in
+        *effective=*)
+          _tmp_v="${_cd_ln#*effective=}"
+          COOLDOWN_VOTER="${_tmp_v%% *}"
+          case "$_cd_ln" in
+            *v=*)
+              _tmp_n="${_cd_ln##*v=}"
+              COOLDOWN_VAL="${_tmp_n%% *}"
+              ;;
+          esac
+          break
+          ;;
+      esac
+    done < /proc/oplus-votable/COOL_DOWN/status
   fi
-  MODEL="$(getprop ro.product.model)"
-  DEVICE="$(getprop ro.product.device)"
-  BUILD_VER="$(getprop ro.build.display.id)"
-  SOC="$(read_node /sys/class/power_supply/battery/capacity)"
-  CHG_STATUS="$(read_node /sys/class/power_supply/battery/status)"
-  TEMP_X10="$(read_node /sys/class/power_supply/battery/temp)"
-  BATT_V="$(read_node /sys/class/power_supply/battery/voltage_now)"
-  BATT_I="$(read_node /sys/class/power_supply/battery/current_now)"
+
+  read_var SOC /sys/class/power_supply/battery/capacity
+  read_var CHG_STATUS /sys/class/power_supply/battery/status
+  read_var TEMP_X10 /sys/class/power_supply/battery/temp
+  read_var BATT_V /sys/class/power_supply/battery/voltage_now
+  read_var BATT_I /sys/class/power_supply/battery/current_now
   BATT_I_UNIT="uA"
-  if [ -d /sys/class/oplus_chg/battery ] || [ "$(read_node /sys/class/power_supply/battery/model_name)" = "oplus battery" ]; then
+  if [ -d /sys/class/oplus_chg/battery ]; then
     BATT_I_UNIT="mA"
+  else
+    read_var _bm /sys/class/power_supply/battery/model_name
+    [ "$_bm" = "oplus battery" ] && BATT_I_UNIT="mA"
   fi
-  USB_ON="$(read_node /sys/class/power_supply/usb/online)"
-  AC_ON="$(read_node /sys/class/power_supply/ac/online)"
+  read_var USB_ON /sys/class/power_supply/usb/online
+  read_var AC_ON /sys/class/power_supply/ac/online
   if [ "$USB_ON" = "1" ] || [ "$AC_ON" = "1" ]; then
     USB_ON=1
   elif [ "$USB_ON" = "0" ] || [ "$AC_ON" = "0" ]; then
     USB_ON=0
   fi
-  WLS_ON="$(read_node /sys/class/power_supply/wireless/online)"
+  read_var WLS_ON /sys/class/power_supply/wireless/online
   if [ "$USB_ON" = "0" ]; then
     USB_V=""
     USB_I=""
   else
-    USB_V="$(read_node /sys/class/power_supply/usb/voltage_now)"
-    USB_I="$(read_node /sys/class/power_supply/usb/current_now)"
+    read_var USB_V /sys/class/power_supply/usb/voltage_now
+    read_var USB_I /sys/class/power_supply/usb/current_now
   fi
-  USB_TYPE_RAW="$(read_node /sys/class/power_supply/usb/usb_type)"
-  USB_PROTO="$(extract_bracket "$USB_TYPE_RAW")"
-  [ -z "$USB_PROTO" ] && USB_PROTO="$(read_node /sys/class/power_supply/usb/real_type)"
-  [ -z "$USB_PROTO" ] && USB_PROTO="$(read_node /sys/class/power_supply/usb/type)"
-  PPS_ING="$(read_node /sys/class/oplus_chg/battery/ppschg_ing)"
-  PPS_PWR="$(read_node /sys/class/oplus_chg/battery/ppschg_power)"
-  VOOC_ING="$(read_node /sys/class/oplus_chg/battery/voocchg_ing)"
-  USB_FAST_CHG="$(read_node /sys/class/oplus_chg/usb/fast_chg_type)"
+  read_var USB_TYPE_RAW /sys/class/power_supply/usb/usb_type
+  extract_bracket_var USB_PROTO "$USB_TYPE_RAW"
+  [ -z "$USB_PROTO" ] && read_var USB_PROTO /sys/class/power_supply/usb/real_type
+  [ -z "$USB_PROTO" ] && read_var USB_PROTO /sys/class/power_supply/usb/type
+  read_var PPS_ING /sys/class/oplus_chg/battery/ppschg_ing
+  read_var PPS_PWR /sys/class/oplus_chg/battery/ppschg_power
+  read_var VOOC_ING /sys/class/oplus_chg/battery/voocchg_ing
+  read_var USB_FAST_CHG /sys/class/oplus_chg/usb/fast_chg_type
   FAST_CHG="$USB_FAST_CHG"
-  [ -z "$FAST_CHG" ] && FAST_CHG="$(read_node /sys/class/oplus_chg/battery/fast_charge)"
-  SOH="$(read_node /sys/class/oplus_chg/battery/battery_soh)"
+  [ -z "$FAST_CHG" ] && read_var FAST_CHG /sys/class/oplus_chg/battery/fast_charge
+  read_var SOH /sys/class/oplus_chg/battery/battery_soh
 
-  printf 'model=%s\n' "$MODEL"
-  printf 'device=%s\n' "$DEVICE"
-  printf 'build=%s\n' "$BUILD_VER"
-  printf 'kver=%s\n' "$KVER"
-  printf 'run_mode=%s\n' "$RUN_MODE"
-  printf 'mod_active=%s\n' "$MOD_ACTIVE"
-  printf 'mod_version=%s\n' "$MOD_VERSION"
-  printf 'cooldown_voter=%s\n' "$COOLDOWN_VOTER"
-  printf 'cooldown_val=%s\n' "$COOLDOWN_VAL"
-  printf 'ko_supported=%s\n' "$KO_OK"
-  printf 'loaded=%s\n' "$LOADED"
-  printf 'active_w=%s\n' "$ACTIVE_W"
-  printf 'config_w=%s\n' "$PPS_MAX_W"
-  printf 'auto_start=%s\n' "$AUTO_START"
-  printf 'boost=%s\n' "$BOOST"
-  printf 'boost_param=%s\n' "${BOOST_PARAM:-0}"
-  printf 'boost_active=%s\n' "${BOOST_ACTIVE:-0}"
-  printf 'led_filter_ok=%s\n' "${LED_FILTER_OK:-0}"
-  printf 'fuse_tripped=%s\n' "$FUSE_TRIPPED"
-  printf 'fuse_reason=%s\n' "$FUSE_REASON"
-  printf 'soc=%s\n' "$SOC"
-  printf 'chg_status=%s\n' "$CHG_STATUS"
-  printf 'temp_x10=%s\n' "$TEMP_X10"
-  printf 'batt_v=%s\n' "$BATT_V"
-  printf 'batt_i=%s\n' "$BATT_I"
-  printf 'batt_i_unit=%s\n' "$BATT_I_UNIT"
-  printf 'usb_online=%s\n' "${USB_ON:-0}"
-  printf 'wireless_online=%s\n' "${WLS_ON:-0}"
-  printf 'usb_v=%s\n' "$USB_V"
-  printf 'usb_i=%s\n' "$USB_I"
-  printf 'usb_proto=%s\n' "$USB_PROTO"
-  printf 'ppschg_ing=%s\n' "$PPS_ING"
-  printf 'ppschg_power=%s\n' "$PPS_PWR"
-  printf 'vooc_active=%s\n' "$VOOC_ING"
-  printf 'usb_fast_chg_type=%s\n' "$USB_FAST_CHG"
-  printf 'fast_charge=%s\n' "$FAST_CHG"
   KO_LOADED_SRC="none"
   KO_LOADED_REV="0"
   KO_IS_LATEST="1"
@@ -448,14 +546,14 @@ cmd_status() {
   if [ "$LOADED" = "1" ]; then
     KO_LOADED_SRC="legacy"
     _meta_sha=""
-    if [ -r "$KO_META_FILE" ]; then
-      _ms="$(sed -n 's/^source=//p' "$KO_META_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
-      _meta_sha="$(sed -n 's/^ko_sha=//p' "$KO_META_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
-      case "$_ms" in ksu|apk) KO_LOADED_SRC="$_ms" ;; esac
-    fi
-    _disk_sha=""
-    if [ -f "$KO_FILE" ] && command -v sha256sum >/dev/null 2>&1; then
-      _disk_sha="$(sha256sum "$KO_FILE" 2>/dev/null | awk '{print tolower($1)}')"
+    if [ -r "$KO_META_FILE" ] && [ ! -L "$KO_META_FILE" ]; then
+      while IFS='=' read -r _mk _mv; do
+        _mv="${_mv%"$CR"}"
+        case "$_mk" in
+          source) case "$_mv" in ksu|apk) KO_LOADED_SRC="$_mv" ;; esac ;;
+          ko_sha) _meta_sha="$_mv" ;;
+        esac
+      done < "$KO_META_FILE"
     fi
     if [ "$KO_LOADED_SRC" = "legacy" ]; then
       KO_IS_LATEST="0"
@@ -484,32 +582,44 @@ cmd_status() {
     fi
   fi
 
-  printf 'ko_loaded_source=%s\n' "$KO_LOADED_SRC"
-  printf 'ko_loaded_rev=%s\n' "$KO_LOADED_REV"
-  printf 'ko_expected_rev=1\n'
-  printf 'ko_is_latest=%s\n' "$KO_IS_LATEST"
-  printf 'ko_channel_match=%s\n' "$KO_CHANNEL_MATCH"
-  printf 'ko_need_reboot=%s\n' "$KO_NEED_REBOOT"
-  printf 'ko_hot_reloadable=1\n'
-  printf 'ko_reboot_reason=%s\n' "$KO_REBOOT_REASON"
   BOOT_DEF="0"
   BOOT_DEF_REASON=""
   if [ "$LOADED" = "0" ] && [ "$FUSE_TRIPPED" = "0" ] && [ "$AUTO_START" = "1" ] && [ -f "$BOOT_DEFERRED" ]; then
     BOOT_DEF="1"
     BOOT_DEF_REASON="开机时正在快充，拔线后自动启用 ${PPS_MAX_W}W"
   fi
-  printf 'boot_deferred=%s\n' "$BOOT_DEF"
-  printf 'boot_deferred_reason=%s\n' "$BOOT_DEF_REASON"
-  printf 'soh=%s\n' "$SOH"
+
+  _bg_allow=""
   _bg_xml="/data/user_de/0/com.oplus.battery/shared_prefs/power_settings_is_changed.xml"
-  _bg_raw="$(cat "$_bg_xml" 2>/dev/null || true)"
-  if [ -n "$_bg_raw" ]; then
-    if printf '%s\n' "$_bg_raw" | grep -Fq 'name="io.github.qimaoww.oneppsbackground" value="true"'; then
-      printf 'coloros_bg_allow=1\n'
-    else
-      printf 'coloros_bg_allow=0\n'
-    fi
+  if [ -r "$_bg_xml" ]; then
+    _bg_allow="0"
+    while IFS= read -r _xln; do
+      case "$_xln" in
+        *'name="io.github.qimaoww.oneppsbackground" value="true"'*)
+          _bg_allow="1"
+          break
+          ;;
+      esac
+    done < "$_bg_xml"
   fi
+
+  # Export summary fields when sourced in-process by onepps_ctl.sh
+  OPD_ST_LOADED="$LOADED"
+  OPD_ST_BOOST_PARAM="${BOOST_PARAM:-0}"
+  OPD_ST_BOOST_ACTIVE="${BOOST_ACTIVE:-0}"
+  OPD_ST_BOOST="$BOOST"
+  OPD_ST_KVER="$KVER"
+
+  printf 'model=%s\ndevice=%s\nbuild=%s\nkver=%s\nrun_mode=%s\nmod_active=%s\nmod_version=%s\ncooldown_voter=%s\ncooldown_val=%s\nko_supported=%s\nloaded=%s\nactive_w=%s\nconfig_w=%s\nauto_start=%s\nboost=%s\nboost_param=%s\nboost_active=%s\nled_filter_ok=%s\nfuse_tripped=%s\nfuse_reason=%s\nsoc=%s\nchg_status=%s\ntemp_x10=%s\nbatt_v=%s\nbatt_i=%s\nbatt_i_unit=%s\nusb_online=%s\nwireless_online=%s\nusb_v=%s\nusb_i=%s\nusb_proto=%s\nppschg_ing=%s\nppschg_power=%s\nvooc_active=%s\nusb_fast_chg_type=%s\nfast_charge=%s\nko_loaded_source=%s\nko_loaded_rev=%s\nko_expected_rev=1\nko_is_latest=%s\nko_channel_match=%s\nko_need_reboot=%s\nko_hot_reloadable=1\nko_reboot_reason=%s\nboot_deferred=%s\nboot_deferred_reason=%s\nsoh=%s\n' \
+    "$MODEL" "$DEVICE" "$BUILD_VER" "$KVER" "$RUN_MODE" "$MOD_ACTIVE" "$MOD_VERSION" \
+    "$COOLDOWN_VOTER" "$COOLDOWN_VAL" "$KO_OK" "$LOADED" "$ACTIVE_W" "$PPS_MAX_W" \
+    "$AUTO_START" "$BOOST" "${BOOST_PARAM:-0}" "${BOOST_ACTIVE:-0}" "${LED_FILTER_OK:-0}" \
+    "$FUSE_TRIPPED" "$FUSE_REASON" "$SOC" "$CHG_STATUS" "$TEMP_X10" "$BATT_V" "$BATT_I" \
+    "$BATT_I_UNIT" "${USB_ON:-0}" "${WLS_ON:-0}" "$USB_V" "$USB_I" "$USB_PROTO" \
+    "$PPS_ING" "$PPS_PWR" "$VOOC_ING" "$USB_FAST_CHG" "$FAST_CHG" \
+    "$KO_LOADED_SRC" "$KO_LOADED_REV" "$KO_IS_LATEST" "$KO_CHANNEL_MATCH" "$KO_NEED_REBOOT" \
+    "$KO_REBOOT_REASON" "$BOOT_DEF" "$BOOT_DEF_REASON" "$SOH"
+  [ -n "$_bg_allow" ] && printf 'coloros_bg_allow=%s\n' "$_bg_allow"
 }
 
 cmd_apply() {
@@ -570,6 +680,7 @@ cmd_apply() {
 }
 
 cmd_disable() {
+  opd_cross_channel_guard || exit 1
   set_cooldown_force 0
   if is_loaded; then
     if rmmod "$MODULE_NAME" 2>&1; then
@@ -596,6 +707,7 @@ cmd_set_boost() {
       exit 2
       ;;
   esac
+  opd_cross_channel_guard || exit 1
   load_cfg
   BOOST="$VAL"
   save_cfg

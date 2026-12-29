@@ -34,6 +34,7 @@ public final class ChargeArchiveStore {
     private static final int OFFLINE_RECHARGE_JUMP_SOC = 15;
     private static final long DEDUP_MERGE_MS = 1_500L;
     private static final long GLITCH_WINDOW_MS = 30_000L;
+    private static final long MAX_BACKWARD_CLOCK_CLAMP_MS = 5L * 60L * 1000L;
 
     public static final class Sample {
         public final long ts;
@@ -304,7 +305,6 @@ public final class ChargeArchiveStore {
         if (Double.isNaN(current) && Double.isNaN(power) && Double.isNaN(vbat) && Double.isNaN(usbV)) {
             return;
         }
-        Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, charging, usbPower, cellV);
         boolean changed = false;
         synchronized (this) {
             if (charging) {
@@ -313,12 +313,18 @@ public final class ChargeArchiveStore {
                 unplugDebounceCount = 0;
 
                 Sample lastChg = liveChargePoints.isEmpty() ? null : liveChargePoints.get(liveChargePoints.size() - 1);
-                // If returning after a break (>2m) from an earlier charging session, finalize that previous session first
-                if (lastChg != null && (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS || ts < lastChg.ts)) {
-                    finalizeLiveChargeLocked(true);
-                    lastChg = null;
+                if (lastChg != null) {
+                    if (ts < lastChg.ts && (lastChg.ts - ts) <= MAX_BACKWARD_CLOCK_CLAMP_MS) {
+                        // Minor NTP clock step backwards: clamp monotonically instead of splitting active session
+                        ts = lastChg.ts;
+                    } else if (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS || ts < lastChg.ts) {
+                        // Returning after >2m break or major clock reset: finalize previous session first
+                        finalizeLiveChargeLocked(true);
+                        lastChg = null;
+                    }
                 }
 
+                Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, true, usbPower, cellV);
                 // Reject physically impossible single-sample glitch (e.g. stale cached broadcast jump)
                 if (isImpossibleGlitch(lastChg, next)) {
                     return;
@@ -334,8 +340,13 @@ public final class ChargeArchiveStore {
                     liveChargeProfile = profile;
                 }
                 if (lastChg != null && ts >= lastChg.ts && ts - lastChg.ts < DEDUP_MERGE_MS) {
+                    // Coalesce dual-source (<1.5s) sample in memory; O(1) append only when SoC advances
                     liveChargePoints.set(liveChargePoints.size() - 1, next);
-                    saveLiveChargeLocked();
+                    if (soc >= 0 && soc != lastChg.soc) {
+                        appendLiveChargeLocked(next);
+                    } else {
+                        saveLiveChargeMetaIfDirtyLocked();
+                    }
                 } else {
                     liveChargePoints.add(next);
                     if (liveChargePoints.size() > MAX_SESSION_POINTS) {
@@ -348,8 +359,9 @@ public final class ChargeArchiveStore {
                 changed = true;
             } else if (statusFull && pluggedOnline) {
                 // Plugged in and battery reports Full (100% bypass standby):
-                // Finalize the completed charging session cleanly with 100% endSoC, and
+                // Finalize the completed charging session cleanly with true 100% endSoC, and
                 // DO NOT pollute live_discharge.tsv until the charger is actually unplugged.
+                boolean wasStandby = fullPluggedStandby;
                 lastSampleCharging = true;
                 fullPluggedStandby = true;
                 unplugDebounceCount = 0;
@@ -357,6 +369,13 @@ public final class ChargeArchiveStore {
                 if (!liveChargePoints.isEmpty()) {
                     if (soc >= 99 && soc > liveChargeMaxSoc) {
                         liveChargeMaxSoc = soc;
+                    }
+                    Sample tail = liveChargePoints.get(liveChargePoints.size() - 1);
+                    int finalSoc = Math.max(soc, liveChargeMaxSoc);
+                    if (finalSoc >= 99 && tail.soc < finalSoc) {
+                        long endTs = Math.max(ts, tail.ts);
+                        liveChargePoints.add(new Sample(
+                                endTs, 0.0, 0.0, vbat, usbV, temp, finalSoc, true, usbPower, cellV));
                     }
                     finalizeLiveChargeLocked(false);
                     changed = true;
@@ -369,6 +388,9 @@ public final class ChargeArchiveStore {
                         changed = true;
                     }
                 }
+                if (!wasStandby) {
+                    changed = true;
+                }
             } else {
                 // Discharging / unplugged
                 lastSampleCharging = false;
@@ -379,7 +401,8 @@ public final class ChargeArchiveStore {
                 if (!liveChargePoints.isEmpty()) {
                     unplugDebounceCount++;
                     Sample lastChg = liveChargePoints.get(liveChargePoints.size() - 1);
-                    boolean longBreak = (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS || ts < lastChg.ts);
+                    boolean longBreak = (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS
+                            || (lastChg.ts - ts) > MAX_BACKWARD_CLOCK_CLAMP_MS);
                     if (unplugDebounceCount < UNPLUG_DEBOUNCE_SAMPLES && !longBreak) {
                         return;
                     }
@@ -401,12 +424,22 @@ public final class ChargeArchiveStore {
 
                 // 3) Append to continuous 100-0% discharge cycle (NEVER wiped by 15-min idle gap or <90% top-up!)
                 Sample lastDis = liveDischargePoints.isEmpty() ? null : liveDischargePoints.get(liveDischargePoints.size() - 1);
+                if (lastDis != null && ts < lastDis.ts) {
+                    if ((lastDis.ts - ts) <= MAX_BACKWARD_CLOCK_CLAMP_MS) {
+                        ts = lastDis.ts;
+                    } else {
+                        return;
+                    }
+                }
+                Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, false, usbPower, cellV);
                 if (isImpossibleGlitch(lastDis, next)) {
                     return;
                 }
                 if (lastDis != null && ts >= lastDis.ts && ts - lastDis.ts < DEDUP_MERGE_MS) {
                     liveDischargePoints.set(liveDischargePoints.size() - 1, next);
-                    saveLiveDischargeLocked();
+                    if (soc >= 0 && soc != lastDis.soc) {
+                        appendLiveDischargeLocked(next);
+                    }
                 } else {
                     liveDischargePoints.add(next);
                     if (liveDischargePoints.size() > MAX_SESSION_POINTS) {
@@ -437,6 +470,7 @@ public final class ChargeArchiveStore {
     }
 
     public synchronized boolean isLastSampleCharging() {
+        if (fullPluggedStandby) return true;
         if (!liveChargePoints.isEmpty() && liveDischargePoints.isEmpty()) return true;
         if (liveChargePoints.isEmpty() && !liveDischargePoints.isEmpty()) return false;
         return lastSampleCharging;
@@ -1030,7 +1064,7 @@ public final class ChargeArchiveStore {
             o.put("protocol", liveChargeProtocol);
             o.put("profile", liveChargeProfile);
             o.put("maxChgSoc", liveChargeMaxSoc);
-            writeTextFast(liveChargeMetaFile, o.toString());
+            writeTextAtomic(liveChargeMetaFile, o.toString());
         } catch (Exception ignored) {}
     }
 
@@ -1044,13 +1078,13 @@ public final class ChargeArchiveStore {
     }
 
     private void saveLiveChargeLocked() {
-        writeSamplesFile(liveChargeFile, liveChargePoints, false);
+        writeSamplesFile(liveChargeFile, liveChargePoints, true);
         savedChargeMetaSig = "";
         saveLiveChargeMetaIfDirtyLocked();
     }
 
     private void saveLiveDischargeLocked() {
-        writeSamplesFile(liveDischargeFile, liveDischargePoints, false);
+        writeSamplesFile(liveDischargeFile, liveDischargePoints, true);
     }
 
     private static List<Sample> readSamplesFile(File f) {

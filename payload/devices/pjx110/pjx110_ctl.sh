@@ -15,7 +15,7 @@ SERVICE_DIR="/data/adb/service.d"
 SERVICE_HOOK="$SERVICE_DIR/onepps_boot.sh"
 LEGACY_OPD_HOOK="$SERVICE_DIR/opd2407_pps_boot.sh"
 BOOT_LOCK="/dev/.onepps_standalone_pjx110_boot.lock"
-PJX_ENV_CACHE="/dev/.onepps_pjx110_env_cache_v1"
+PJX_ENV_CACHE="/dev/.onepps_pjx110_env_cache_v2"
 
 ZF_KO="$DEV_DIR/pjx110_pps_runtime.ko"
 ZF_PROFILES="$DEV_DIR/zeroflash_profiles.tsv"
@@ -271,6 +271,22 @@ disable_standalone_zf_boot_only() {
   rm -f "/dev/.onepps_standalone_pjx110_boot_deferred" 2>/dev/null || true
 }
 
+disable_standalone_ufcs_boot_only() {
+  _sucfg="$STANDALONE_STATE_DIR/ufcs.conf"
+  if [ -f "$_sucfg" ] && [ ! -L "$_sucfg" ]; then
+    _sd="$(sed -n 's/^disable=//p' "$_sucfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _sb="$(sed -n 's/^boot_apply=//p' "$_sucfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    if [ "$_sb" = "1" ]; then
+      case "$_sd" in 0|1) ;; *) _sd=0 ;; esac
+      _stmp="${_sucfg}.onepps.$$"
+      if (umask 077; printf 'format=1\ndisable=%s\nboot_apply=0\n' "$_sd" > "$_stmp"); then
+        mv -f "$_stmp" "$_sucfg" 2>/dev/null || rm -f "$_stmp"
+        sync
+      fi
+    fi
+  fi
+}
+
 zf_lookup_profile() {
   _want_sha="$1"
   ZF_MATCH_FAMILY=""; ZF_MATCH_FIRMWARE=""; ZF_MATCH_TESTED="0"
@@ -434,7 +450,7 @@ zf_check_env_status_fast() {
   fi
 
   read_var _apk_stamp "$SHARED_ONEPPS_DIR/.apk_ver"
-  _want_key="1|${ZF_EXPECTED_KO_SHA}|${ZF_EXPECTED_PROFILES_SHA}|${ZF_EXPECTED_KO_REV}|${_apk_stamp}|${DEV_DIR}"
+  _want_key="2|${ZF_EXPECTED_KO_SHA}|${ZF_EXPECTED_PROFILES_SHA}|${ZF_EXPECTED_KO_REV}|${_apk_stamp}|${DEV_DIR}"
   _hit=0
   if [ -r "$PJX_ENV_CACHE" ] && [ ! -L "$PJX_ENV_CACHE" ]; then
     _ec_key=""
@@ -449,9 +465,10 @@ zf_check_env_status_fast() {
         TESTED) _ec_tst="$_ev" ;;
       esac
     done < "$PJX_ENV_CACHE"
-    if [ "$_ec_key" = "$_want_key" ] && [ -n "$_ec_compat" ]; then
-      ZF_COMPAT="$_ec_compat"
-      ZF_REASON="$_ec_reason"
+    # Strictly honor positive compatibility cache hits only (never lock in transient failures)
+    if [ "$_ec_key" = "$_want_key" ] && [ "$_ec_compat" = "1" ]; then
+      ZF_COMPAT="1"
+      ZF_REASON=""
       ZF_MATCH_FIRMWARE="$_ec_fw"
       ZF_MATCH_TESTED="$_ec_tst"
       _hit=1
@@ -460,10 +477,10 @@ zf_check_env_status_fast() {
 
   if [ "$_hit" != "1" ]; then
     zf_check_env
-    if [ "$ZF_DTBO_ACTIVE" = "0" ]; then
+    if [ "$ZF_COMPAT" = "1" ] && [ "$ZF_DTBO_ACTIVE" = "0" ]; then
       _etmp="${PJX_ENV_CACHE}.tmp.$$"
-      if (umask 022; printf 'KEY=%s\nCOMPAT=%s\nREASON=%s\nFW=%s\nTESTED=%s\n' \
-          "$_want_key" "$ZF_COMPAT" "$ZF_REASON" "$ZF_MATCH_FIRMWARE" "$ZF_MATCH_TESTED" > "$_etmp" 2>/dev/null); then
+      if (umask 022; printf 'KEY=%s\nCOMPAT=1\nREASON=\nFW=%s\nTESTED=%s\n' \
+          "$_want_key" "$ZF_MATCH_FIRMWARE" "$ZF_MATCH_TESTED" > "$_etmp" 2>/dev/null); then
         mv -f "$_etmp" "$PJX_ENV_CACHE" 2>/dev/null || rm -f "$_etmp" 2>/dev/null || true
       fi
     fi
@@ -664,6 +681,7 @@ apply_state() {
     fi
     if [ "$_boot" = "1" ]; then
       disable_standalone_zf_boot_only
+      disable_standalone_ufcs_boot_only
       remove_service_hook
     fi
     if [ "$_boost" = "2" ] && ! ksu_module_supports_turbo; then
@@ -712,8 +730,11 @@ apply_state() {
   if [ "$ZF_LOADED" = "1" ]; then
     # Strict runtime isolation: refuse mutating a KSU-loaded or legacy .ko from standalone Root!
     _loaded_src="$(read_node "$ZF_MOD_PARAMS/ko_source")"
-    if [ "$_loaded_src" != "2" ]; then
+    if [ "$_loaded_src" = "1" ]; then
       echo "当前内存仍驻留 KSU 模块驱动，为避免影响模块，请先重启手机后再由独立 Root 启用" >&2
+      return 1
+    elif [ "$_loaded_src" != "2" ]; then
+      echo "当前内存仍驻留旧版驱动，请先重启手机后再由独立 Root 启用" >&2
       return 1
     fi
 

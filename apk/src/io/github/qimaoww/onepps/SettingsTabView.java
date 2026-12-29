@@ -39,8 +39,8 @@ public final class SettingsTabView extends FrameLayout {
     }
 
     public static final class State {
-        public String appVersion = "1.2.8";
-        public String headerPill = "v1.2.8";
+        public String appVersion = "1.2.9";
+        public String headerPill = "v1.2.9";
         public String channelLabel = "读取中";
         public int channelColor = 0;
         public String deviceFwLabel = "读取中";
@@ -153,7 +153,7 @@ public final class SettingsTabView extends FrameLayout {
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         headerVersionPill = new TextView(ctx);
-        headerVersionPill.setText("v1.2.8");
+        headerVersionPill.setText("v1.2.9");
         headerVersionPill.setTextColor(pal.accent);
         headerVersionPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         headerVersionPill.setTypeface(Typeface.DEFAULT_BOLD);
@@ -357,6 +357,17 @@ public final class SettingsTabView extends FrameLayout {
 
         wrap.addView(card);
         return wrap;
+    }
+
+    public void animateThemeSelection(int mode) {
+        if (themeTray != null) {
+            themeTray.select(mode, pal.blue, true);
+        }
+        for (int i = 0; i < 3; i++) {
+            boolean active = (i == mode);
+            themeSegs[i].setSelected(active);
+            MotionFx.animateTextColor(themeSegs[i], active ? Color.WHITE : pal.muted, 150L);
+        }
     }
 
     public void render(State s) {

@@ -1,5 +1,7 @@
 # OnePPS — 一加 / OPlus 通用动态模式 PPS 快充控制端
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 **OnePPS** 是一款 100% 纯原生 Android 通用快充控制 APK（零 WebView、零 Gradle 依赖、零 `INTERNET` 权限），自动识别机型与已安装的 KernelSU 模块，同时支持 **KSU 模块免 Root 联动**（配合 `PJX110-PPS-KSU v1.3.0-rc6+` 或 `OPD2407-PPS v1.3.0+` 无需授予 APK Root 权限）与 **独立 Root 运行**，全程动态内存控制不刷写任何系统分区，内置开机防砖熔断保护。
 
 ## 已内置适配机型
@@ -69,3 +71,7 @@ bash apk/build_apk.sh --build-type release
   - `ONEPPS_KEY_ALIAS`：密钥别名（如 `onepps-release`）
   - `ONEPPS_STORE_PASS`：密钥库密码
   - `ONEPPS_KEY_PASS`：密钥密码（可选，留空时默认与 `ONEPPS_STORE_PASS` 相同）
+
+## 许可协议
+
+本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`LicenseRef-MITNC-1.0`）发布。详情见 [LICENSE](LICENSE)。

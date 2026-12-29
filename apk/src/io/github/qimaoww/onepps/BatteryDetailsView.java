@@ -187,6 +187,10 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
 
     private void startStreamAnimation() {
         stopStreamAnimation();
+        if (!MotionFx.animatorsEnabled()) {
+            if (scopeStatusDot != null) scopeStatusDot.setAlpha(1f);
+            return;
+        }
         streamAnim = ValueAnimator.ofFloat(0f, 1f);
         streamAnim.setDuration(2400L);
         streamAnim.setRepeatCount(ValueAnimator.INFINITE);
@@ -705,50 +709,11 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         divTop.setBackgroundColor(divCol);
         card.addView(divTop, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
 
-        LinearLayout r1 = new LinearLayout(ctx);
-        r1.setOrientation(LinearLayout.HORIZONTAL);
-        r1.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r1Lp.topMargin = dp(8);
-        statPeakP = addPairStat(r1, "峰值功率", Color.parseColor("#8AF0FF"))[1];
-        addVerticalHairline(r1, divCol);
-        statAvgP = addPairStat(r1, "平均功率", Color.parseColor("#E8F4FF"))[1];
-        card.addView(r1, r1Lp);
-
-        LinearLayout r2 = new LinearLayout(ctx);
-        r2.setOrientation(LinearLayout.HORIZONTAL);
-        r2.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r2Lp.topMargin = dp(6);
-        statPeakI = addPairStat(r2, "峰值电流", Color.parseColor("#7CFFB8"))[1];
-        addVerticalHairline(r2, divCol);
-        statAvgI = addPairStat(r2, "平均电流", Color.parseColor("#E8F4FF"))[1];
-        card.addView(r2, r2Lp);
-
-        LinearLayout r3 = new LinearLayout(ctx);
-        r3.setOrientation(LinearLayout.HORIZONTAL);
-        r3.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams r3Lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r3Lp.topMargin = dp(6);
-        r3Lp.bottomMargin = dp(8);
-        statCellVal = addPairStat(r3, "单电芯", Color.WHITE)[1];
-        addVerticalHairline(r3, divCol);
-        TextView[] inPair = addPairStat(r3, "输入", Color.parseColor("#E8F4FF"));
-        statInputLabel = inPair[0];
-        statInputVal = inPair[1];
-        card.addView(r3, r3Lp);
-
-        View div = new View(ctx);
-        div.setBackgroundColor(divCol);
-        card.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
-
+        // Option E canonical order: Curve & mode tabs directly beneath Hero Wattage (above 6 metrics & health footer)
         FrameLayout ctrlSlot = new FrameLayout(ctx);
         LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
-        trLp.topMargin = dp(9);
+        trLp.topMargin = dp(8);
         trLp.bottomMargin = dp(6);
 
         tabBarWrap = new MotionFx.SlidingSegmentTray(ctx, 8f, false);
@@ -808,6 +773,7 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         LinearLayout.LayoutParams lrLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lrLp.topMargin = dp(7);
+        lrLp.bottomMargin = dp(8);
 
         legPrimary = buildFlatLegend("● 功率W", Color.parseColor("#78F0FF"), null);
         legCap = buildFlatLegend("● 电量%", Color.parseColor("#F9A8D4"), v -> {
@@ -838,6 +804,46 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         legRow.addView(legTemp, new LinearLayout.LayoutParams(0, dp(24), 1f));
         card.addView(legRow, lrLp);
 
+        View div = new View(ctx);
+        div.setBackgroundColor(divCol);
+        card.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+
+        LinearLayout r1 = new LinearLayout(ctx);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
+        r1.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r1Lp.topMargin = dp(8);
+        statPeakP = addPairStat(r1, "峰值功率", Color.parseColor("#8AF0FF"))[1];
+        addVerticalHairline(r1, divCol);
+        statAvgP = addPairStat(r1, "平均功率", Color.parseColor("#E8F4FF"))[1];
+        card.addView(r1, r1Lp);
+
+        LinearLayout r2 = new LinearLayout(ctx);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
+        r2.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r2Lp.topMargin = dp(6);
+        statPeakI = addPairStat(r2, "峰值电流", Color.parseColor("#7CFFB8"))[1];
+        addVerticalHairline(r2, divCol);
+        statAvgI = addPairStat(r2, "平均电流", Color.parseColor("#E8F4FF"))[1];
+        card.addView(r2, r2Lp);
+
+        LinearLayout r3 = new LinearLayout(ctx);
+        r3.setOrientation(LinearLayout.HORIZONTAL);
+        r3.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams r3Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r3Lp.topMargin = dp(6);
+        r3Lp.bottomMargin = dp(2);
+        statCellVal = addPairStat(r3, "单电芯", Color.WHITE)[1];
+        addVerticalHairline(r3, divCol);
+        TextView[] inPair = addPairStat(r3, "输入", Color.parseColor("#E8F4FF"));
+        statInputLabel = inPair[0];
+        statInputVal = inPair[1];
+        card.addView(r3, r3Lp);
+
         // Option E: Fuse battery health & hardware KPI footer cleanly into bottom of Blue Hero Card
         appendFusedHealthFooter(card, divCol);
 
@@ -850,8 +856,8 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         View v = new View(ctx);
         v.setBackgroundColor(color);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Math.max(1, dp(1)), dp(13));
-        lp.leftMargin = dp(10);
-        lp.rightMargin = dp(10);
+        lp.leftMargin = dp(7);
+        lp.rightMargin = dp(7);
         row.addView(v, lp);
     }
 
@@ -863,21 +869,21 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         TextView k = new TextView(ctx);
         k.setText(label);
         k.setTextColor(Color.parseColor("#BFE0FF"));
-        k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
         k.setSingleLine(true);
         item.addView(k);
 
         TextView v = new TextView(ctx);
         v.setText("—");
         v.setTextColor(valColor);
-        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
         v.setTypeface(Typeface.DEFAULT_BOLD);
         v.setFontFeatureSettings("tnum");
         v.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         v.setSingleLine(true);
         v.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        vLp.leftMargin = dp(6);
+        vLp.leftMargin = dp(4);
         item.addView(v, vLp);
 
         row.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -953,7 +959,11 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         title.setTextColor(pal.ink);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        hdr.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams ttLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ttLp.rightMargin = dp(8);
+        hdr.addView(title, ttLp);
 
         tempStatsMeta = new TextView(ctx);
         tempStatsMeta.setText("—");
@@ -999,11 +1009,12 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         topLimitBtn = new TextView(ctx);
         topLimitBtn.setText("上限 " + store.getMaxArchives());
         topLimitBtn.setTextColor(pal.accent);
-        topLimitBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+        topLimitBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
         topLimitBtn.setTypeface(Typeface.DEFAULT_BOLD);
         topLimitBtn.setFontFeatureSettings("tnum");
         topLimitBtn.setGravity(Gravity.CENTER);
-        topLimitBtn.setPadding(dp(9), 0, dp(9), 0);
+        topLimitBtn.setSingleLine(true);
+        topLimitBtn.setPadding(dp(7), 0, dp(7), 0);
         topLimitBtn.setBackground(roundedBox(pal.tint, 9));
         topLimitBtn.setOnClickListener(v -> {
             MotionFx.hapticTick(v);
@@ -1015,10 +1026,11 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         archiveNowBtn = new TextView(ctx);
         archiveNowBtn.setText("存档当前");
         archiveNowBtn.setTextColor(pal.accent);
-        archiveNowBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+        archiveNowBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
         archiveNowBtn.setTypeface(Typeface.DEFAULT_BOLD);
         archiveNowBtn.setGravity(Gravity.CENTER);
-        archiveNowBtn.setPadding(dp(9), 0, dp(9), 0);
+        archiveNowBtn.setSingleLine(true);
+        archiveNowBtn.setPadding(dp(7), 0, dp(7), 0);
         archiveNowBtn.setBackground(roundedBox(pal.tint, 9));
         archiveNowBtn.setOnClickListener(v -> {
             MotionFx.hapticTick(v);
@@ -1034,16 +1046,17 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         });
         MotionFx.attachPressFeedback(archiveNowBtn, 0.94f);
         LinearLayout.LayoutParams anLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
-        anLp.leftMargin = dp(5);
+        anLp.leftMargin = dp(4);
         hdr.addView(archiveNowBtn, anLp);
 
         clearArchivesBtn = new TextView(ctx);
         clearArchivesBtn.setText("清空");
         clearArchivesBtn.setTextColor(pal.danger);
-        clearArchivesBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+        clearArchivesBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
         clearArchivesBtn.setTypeface(Typeface.DEFAULT_BOLD);
         clearArchivesBtn.setGravity(Gravity.CENTER);
-        clearArchivesBtn.setPadding(dp(9), 0, dp(9), 0);
+        clearArchivesBtn.setSingleLine(true);
+        clearArchivesBtn.setPadding(dp(7), 0, dp(7), 0);
         clearArchivesBtn.setBackground(roundedBox(pal.dangerBg, 9));
         clearArchivesBtn.setVisibility(View.GONE);
         clearArchivesBtn.setOnClickListener(v -> {
@@ -1052,9 +1065,12 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         });
         MotionFx.attachPressFeedback(clearArchivesBtn, 0.94f);
         LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
-        clLp.leftMargin = dp(5);
+        clLp.leftMargin = dp(4);
         hdr.addView(clearArchivesBtn, clLp);
         card.addView(hdr);
+        MotionFx.expandTouchTarget(card, topLimitBtn, 48);
+        MotionFx.expandTouchTarget(card, archiveNowBtn, 48);
+        MotionFx.expandTouchTarget(card, clearArchivesBtn, 48);
 
         archiveSegWrap = new MotionFx.SlidingSegmentTray(ctx, 9f, false);
         archiveSegWrap.setPadding(dp(3), dp(3), dp(3), dp(3));
@@ -1270,8 +1286,21 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         String durStr = formatElapsedCompact(m.effectiveDurationMs());
         scopeMeta.setText(formatTimeRange(m.startTs, m.endTs) + " · " + durStr);
 
-        double showP = isLive ? last.power : m.peakPower;
-        double showI = isLive ? last.current : m.peakCurrent;
+        double showP;
+        double showI;
+        if (fullStandbyLatest) {
+            // While plugged at 100% standby, show live 0W standby readout in hero (peaks remain in summary stats below)
+            showP = 0.0;
+            showI = 0.0;
+            if (lastStatus != null && !lastStatus.isEmpty()) {
+                OplusProtocolHelper.Telemetry liveT = OplusProtocolHelper.parse(ctx, lastStatus);
+                if (!Double.isNaN(liveT.powerW)) showP = liveT.powerW;
+                if (!Double.isNaN(liveT.signedCurrentA)) showI = liveT.signedCurrentA;
+            }
+        } else {
+            showP = isLive ? last.power : m.peakPower;
+            showI = isLive ? last.current : m.peakCurrent;
+        }
         if (!Double.isNaN(showP)) {
             heroPowerVal.setText(String.format(Locale.US, showP >= 10.0 ? "%.1f" : "%.2f", showP));
             heroPowerUnit.setVisibility(View.VISIBLE);
@@ -1308,7 +1337,7 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         double cellV = (!Double.isNaN(last.cellV) && last.cellV > 2.0) ? last.cellV : m.latestCellV;
         if (!Double.isNaN(cellV) && cellV > 2.0) {
             if ((isLive || fullStandbyLatest) && liveDualCellDeltaMv >= 0) {
-                statCellVal.setText(String.format(Locale.US, "%.3fV · Δ%dmV", cellV, liveDualCellDeltaMv));
+                statCellVal.setText(String.format(Locale.US, "%.2fV Δ%dmV", cellV, liveDualCellDeltaMv));
             } else {
                 statCellVal.setText(String.format(Locale.US, "%.3f V", cellV));
             }
@@ -1316,16 +1345,25 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
             statCellVal.setText("—");
         }
 
-        double rawUsbP = (!Double.isNaN(last.usbPower) && last.usbPower > 0.1) ? last.usbPower : m.peakUsbPower;
-        // Guard against misleading 5V buck-idle usbPower (e.g. 2.5W on a 39W PPS direct-charge session)
-        boolean usbPPlausible = !Double.isNaN(rawUsbP) && rawUsbP > 0.5
-                && (!chargingCycle || Double.isNaN(m.peakPower) || m.peakPower < 8.0 || rawUsbP >= m.peakPower * 0.70);
+        // Compare live usbPower against live battery power (never against historical session peakPower!),
+        // and archived peakUsbPower against session peakPower so CV taper never falsely hides valid USB power.
+        double rawUsbP;
+        boolean usbPPlausible;
+        if (isLive) {
+            rawUsbP = (!Double.isNaN(last.usbPower) && last.usbPower > 0.1) ? last.usbPower : Double.NaN;
+            usbPPlausible = !Double.isNaN(rawUsbP) && rawUsbP > 0.5
+                    && (!chargingCycle || Double.isNaN(last.power) || last.power < 2.0 || rawUsbP >= last.power * 0.75);
+        } else {
+            rawUsbP = m.peakUsbPower;
+            usbPPlausible = !Double.isNaN(rawUsbP) && rawUsbP > 0.5
+                    && (!chargingCycle || Double.isNaN(m.peakPower) || m.peakPower < 8.0 || rawUsbP >= m.peakPower * 0.70);
+        }
         double usbV = (!Double.isNaN(last.usbV) && last.usbV > 3.5) ? last.usbV : m.maxUsbV;
-        if (chargingCycle && !Double.isNaN(m.maxUsbV) && m.maxUsbV > usbV) {
+        if (!isLive && chargingCycle && !Double.isNaN(m.maxUsbV) && m.maxUsbV > usbV) {
             usbV = m.maxUsbV;
         }
         if (usbPPlausible && (chargingCycle || isLive)) {
-            statInputLabel.setText("USB 输入");
+            statInputLabel.setText(isLive ? "USB 输入" : "USB 峰值");
             statInputVal.setText(fmtWSpaced(rawUsbP));
         } else if (chargingCycle && !Double.isNaN(usbV) && usbV > 3.5) {
             statInputLabel.setText(isLive ? "VBUS" : "VBUS 峰值");
