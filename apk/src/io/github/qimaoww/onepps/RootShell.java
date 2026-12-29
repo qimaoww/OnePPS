@@ -7,11 +7,13 @@ import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -19,11 +21,15 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class RootShell {
     public static final String WORK_DIR = "/data/adb/onepps";
-    public static final String PAYLOAD_STAMP = "127_r8c";
+    public static final String PAYLOAD_STAMP = "128_r9_fast";
     public static final String DAEMON_SOCKET = "onepps_ctl";
     public static final int ERR_ROOT_DENIED = -13;
     public static final int ERR_CHANNEL_UNAVAILABLE = -14;
@@ -44,6 +50,16 @@ public final class RootShell {
     ));
 
     private static volatile boolean payloadSynced = false;
+    private static volatile String syncedChannelMode = null;
+
+    // Persistent interactive root shell for sub-100ms status polls (zero su spawn / zero thread churn)
+    private static final Object PERSISTENT_LOCK = new Object();
+    private static final AtomicLong CMD_SEQ = new AtomicLong(1);
+    private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor();
+    private static Process persistentProc = null;
+    private static OutputStream persistentIn = null;
+    private static BufferedReader persistentOut = null;
+    private static boolean persistentVerifiedRoot = false;
 
     public static final class Result {
         public final int code;
@@ -84,6 +100,9 @@ public final class RootShell {
 
     public static String setChannelMode(Context ctx, String mode) {
         String resolved = normalizeChannelMode(mode);
+        if (!resolved.equals(cachedChannelMode)) {
+            syncedChannelMode = null;
+        }
         cachedChannelMode = resolved;
         if (ctx != null) {
             ctx.getApplicationContext()
@@ -190,6 +209,124 @@ public final class RootShell {
         }
     }
 
+    private static void closePersistentLocked() {
+        persistentVerifiedRoot = false;
+        if (persistentIn != null) {
+            try { persistentIn.close(); } catch (Exception ignored) {}
+            persistentIn = null;
+        }
+        if (persistentOut != null) {
+            try { persistentOut.close(); } catch (Exception ignored) {}
+            persistentOut = null;
+        }
+        if (persistentProc != null) {
+            try { persistentProc.destroyForcibly(); } catch (Exception ignored) {}
+            persistentProc = null;
+        }
+    }
+
+    private static boolean ensurePersistentSessionLocked() {
+        if (persistentProc != null && persistentIn != null && persistentOut != null) {
+            if (persistentProc.isAlive() && persistentVerifiedRoot) {
+                return true;
+            }
+            closePersistentLocked();
+        }
+        try {
+            ProcessBuilder pb = new ProcessBuilder("su");
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            persistentProc = p;
+            persistentIn = p.getOutputStream();
+            persistentOut = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8), 8192);
+            persistentVerifiedRoot = true;
+            return true;
+        } catch (IOException e) {
+            closePersistentLocked();
+            return false;
+        }
+    }
+
+    /**
+     * Execute a fast command inside the persistent interactive su session.
+     * Single-stream framed protocol: zero per-call su spawn, zero per-call threads, zero deadlock risk.
+     */
+    private static Result execSuFast(String command, long timeoutMs) {
+        synchronized (PERSISTENT_LOCK) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (!ensurePersistentSessionLocked()) {
+                    return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
+                }
+                final Process procRef = persistentProc;
+                final long seq = CMD_SEQ.getAndIncrement();
+                final String errMark = "__ONEPPS_ERR_" + seq + "__";
+                final String endPrefix = "__ONEPPS_END_" + seq + "_";
+                final boolean[] timedOut = new boolean[]{false};
+                ScheduledFuture<?> killTask = null;
+                if (timeoutMs > 0) {
+                    killTask = WATCHDOG.schedule(() -> {
+                        timedOut[0] = true;
+                        try { procRef.destroyForcibly(); } catch (Exception ignored) {}
+                    }, timeoutMs, TimeUnit.MILLISECONDS);
+                }
+                try {
+                    String script =
+                            "__ef=\"/dev/.onepps_err_$$\"\n" +
+                            "( " + command + " ) 2>\"$__ef\"\n" +
+                            "__rc=$?\n" +
+                            "printf '\\n" + errMark + "\\n'\n" +
+                            "if [ -s \"$__ef\" ]; then cat \"$__ef\"; fi\n" +
+                            "printf '\\n" + endPrefix + "%d__\\n' \"$__rc\"\n";
+                    persistentIn.write(script.getBytes(StandardCharsets.UTF_8));
+                    persistentIn.flush();
+
+                    StringBuilder outSb = new StringBuilder(1024);
+                    StringBuilder errSb = new StringBuilder(64);
+                    boolean inErr = false;
+                    int exitCode = -1;
+                    boolean gotEnd = false;
+                    String line;
+                    while ((line = persistentOut.readLine()) != null) {
+                        if (!inErr && errMark.equals(line)) {
+                            inErr = true;
+                            continue;
+                        }
+                        if (inErr && line.startsWith(endPrefix) && line.endsWith("__")) {
+                            String rcStr = line.substring(endPrefix.length(), line.length() - 2);
+                            try { exitCode = Integer.parseInt(rcStr); } catch (NumberFormatException ignored) {}
+                            gotEnd = true;
+                            break;
+                        }
+                        StringBuilder target = inErr ? errSb : outSb;
+                        if (target.length() > 0) target.append('\n');
+                        target.append(line);
+                    }
+                    if (killTask != null) killTask.cancel(false);
+
+                    if (timedOut[0]) {
+                        closePersistentLocked();
+                        return new Result(-124, outSb.toString(), "执行超时");
+                    }
+                    if (!gotEnd) {
+                        closePersistentLocked();
+                        if (attempt == 0) continue;
+                        return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
+                    }
+                    return new Result(exitCode, outSb.toString(), errSb.toString());
+                } catch (IOException e) {
+                    if (killTask != null) killTask.cancel(false);
+                    closePersistentLocked();
+                    if (timedOut[0]) {
+                        return new Result(-124, "", "执行超时");
+                    }
+                    if (attempt == 0) continue;
+                    return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
+                }
+            }
+            return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
+        }
+    }
+
     public static Result execSu(String command, long timeoutMs) {
         Process proc = null;
         try {
@@ -282,25 +419,47 @@ public final class RootShell {
     }
 
     public static synchronized Result ensureReady(Context ctx, boolean force) {
-        if (payloadSynced && !force) {
+        return ensureReadyAndChannel(ctx, force, null);
+    }
+
+    private static synchronized Result ensureReadyAndChannel(Context ctx, boolean force, String channelMode) {
+        boolean needPayload = force || !payloadSynced;
+        boolean needChannel = channelMode != null && !channelMode.equals(syncedChannelMode);
+        if (!needPayload && !needChannel) {
             return new Result(0, "ok", "");
         }
 
-        String probeCmd =
-                "if [ \"$(id -u)\" != \"0\" ]; then exit 13; fi; " +
-                "if [ -x '" + WORK_DIR + "/onepps_ctl.sh' ] && [ \"$(cat '" + WORK_DIR + "/.apk_ver' 2>/dev/null)\" = '" + PAYLOAD_STAMP + "' ]; then " +
-                "  echo READY; exit 0; " +
-                "fi; " +
-                "echo NEED_SYNC";
-        Result probe = execSu(probeCmd, 6000);
-        if (probe.code != 0) {
-            payloadSynced = false;
-            return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
-        }
+        // Fast single round-trip probe inside persistent su session (checks root + payload stamp + channel_mode together)
+        if (!force) {
+            StringBuilder probe = new StringBuilder();
+            probe.append("if [ \"$(id -u)\" != \"0\" ]; then exit 13; fi; ");
+            probe.append("_av=''; [ -r '").append(WORK_DIR).append("/.apk_ver' ] && IFS= read -r _av < '").append(WORK_DIR).append("/.apk_ver'; ");
+            probe.append("if [ -x '").append(WORK_DIR).append("/onepps_ctl.sh' ] && [ \"$_av\" = '").append(PAYLOAD_STAMP).append("' ]; then ");
+            if (channelMode != null) {
+                probe.append("_cm=''; [ -r '").append(WORK_DIR).append("/channel_mode' ] && IFS= read -r _cm < '").append(WORK_DIR).append("/channel_mode'; ");
+                probe.append("if [ \"$_cm\" != '").append(channelMode).append("' ]; then ");
+                probe.append("/system/bin/sh '").append(WORK_DIR).append("/onepps_ctl.sh' sync_channel ").append(channelMode).append(" >/dev/null 2>&1; ");
+                probe.append("fi; ");
+            }
+            probe.append("echo READY; exit 0; ");
+            probe.append("fi; echo NEED_SYNC");
 
-        if (!force && "READY".equals(probe.stdout.trim())) {
-            payloadSynced = true;
-            return new Result(0, "READY", "");
+            Result r = execSuFast(probe.toString(), 6000);
+            if (r.code != 0) {
+                payloadSynced = false;
+                return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
+            }
+            if ("READY".equals(r.stdout.trim())) {
+                payloadSynced = true;
+                if (channelMode != null) syncedChannelMode = channelMode;
+                return new Result(0, "READY", "");
+            }
+        } else {
+            Result r = execSuFast("if [ \"$(id -u)\" != \"0\" ]; then exit 13; fi; echo OK", 6000);
+            if (r.code != 0) {
+                payloadSynced = false;
+                return new Result(ERR_ROOT_DENIED, "", "请刷入 KSU 模块启用 KSU 联动，或授予 Root 权限");
+            }
         }
 
         try {
@@ -313,20 +472,53 @@ public final class RootShell {
                     "mkdir -p '" + WORK_DIR + "' && " +
                     "cp -rf '" + stageDir.getAbsolutePath() + "/.' '" + WORK_DIR + "/' && " +
                     "printf '%s\\n' '" + PAYLOAD_STAMP + "' > '" + WORK_DIR + "/.apk_ver' && " +
-                    "find '" + WORK_DIR + "' -type d -exec chmod 755 {} + && " +
-                    "find '" + WORK_DIR + "' -type f -name '*.sh' -exec chmod 755 {} + && " +
-                    "find '" + WORK_DIR + "' -type f ! -name '*.sh' -exec chmod 644 {} +";
+                    "rm -f /dev/.onepps_static_cache_v1 /dev/.onepps_pjx110_env_cache_v1 2>/dev/null; " +
+                    "chmod 755 '" + WORK_DIR + "' '" + WORK_DIR + "/onepps_ctl.sh' && " +
+                    "chmod 644 '" + WORK_DIR + "/.apk_ver' && " +
+                    "if [ -d '" + WORK_DIR + "/devices' ]; then " +
+                    "  find '" + WORK_DIR + "/devices' -type d -exec chmod 755 {} + && " +
+                    "  find '" + WORK_DIR + "/devices' -type f -name '*.sh' -exec chmod 755 {} + && " +
+                    "  find '" + WORK_DIR + "/devices' -type f ! -name '*.sh' -exec chmod 644 {} +; " +
+                    "fi" +
+                    (channelMode != null
+                            ? " && /system/bin/sh '" + WORK_DIR + "/onepps_ctl.sh' sync_channel " + channelMode + " >/dev/null 2>&1"
+                            : "");
 
-            Result syncRes = execSu(cmd, 15000);
+            Result syncRes = execSuFast(cmd, 15000);
             if (syncRes.code != 0) {
                 return new Result(syncRes.code, syncRes.stdout,
                         syncRes.stderr.isEmpty() ? "初始化 OnePPS 运行目录失败" : syncRes.stderr);
             }
             payloadSynced = true;
+            if (channelMode != null) syncedChannelMode = channelMode;
             return new Result(0, "synced", "");
         } catch (IOException e) {
             return new Result(-2, "", "释放内置驱动载荷失败: " + e.getMessage());
         }
+    }
+
+    /**
+     * Persist channel_mode to /data/adb/onepps/channel_mode and enforce boot-autostart
+     * mutual exclusion between KSU modules and OnePPS standalone Root.
+     */
+    public static Result syncChannelMode(Context ctx, String mode) {
+        String resolved = normalizeChannelMode(mode);
+        Result init = ensureReady(ctx, false);
+        if (init.code != 0) {
+            syncedChannelMode = null;
+            if (init.code == ERR_ROOT_DENIED && !CHANNEL_ROOT.equals(resolved)) {
+                return new Result(0,
+                        "channel_mode=" + resolved + "\nksu_boot_disabled=0\nstandalone_boot_disabled=0\n",
+                        "");
+            }
+            return init;
+        }
+        String cmd = "/system/bin/sh '" + WORK_DIR + "/onepps_ctl.sh' sync_channel " + resolved;
+        Result res = execSuFast(cmd, 10000);
+        if (res.code == 0) {
+            syncedChannelMode = resolved;
+        }
+        return res;
     }
 
     public static Result callCtl(Context ctx, String action, String arg1) {
@@ -388,7 +580,7 @@ public final class RootShell {
         }
 
         // 2. Universal Root path (auto-links KSU module, forces KSU, or forces standalone payload)
-        Result init = ensureReady(ctx, false);
+        Result init = ensureReadyAndChannel(ctx, false, channelMode);
         if (init.code != 0) {
             if (oldDaemonReject) {
                 if ("diag".equals(action)) {
@@ -417,12 +609,13 @@ public final class RootShell {
         if (!c1.isEmpty()) cmd.append(' ').append(c1);
         if (!c2.isEmpty()) cmd.append(' ').append(c2);
 
-        Result res = execSu(cmd.toString(), timeout);
+        boolean useIsolatedSu = action.startsWith("dtbo_") || "diag".equals(action) || "reboot".equals(action);
+        Result res = useIsolatedSu ? execSu(cmd.toString(), timeout) : execSuFast(cmd.toString(), timeout);
         if (res.code == 127 || (res.code != 0 && res.stderr.contains("No such file"))) {
             payloadSynced = false;
-            Result reinit = ensureReady(ctx, true);
+            Result reinit = ensureReadyAndChannel(ctx, true, channelMode);
             if (reinit.code == 0) {
-                res = execSu(cmd.toString(), timeout);
+                res = useIsolatedSu ? execSu(cmd.toString(), timeout) : execSuFast(cmd.toString(), timeout);
             }
         }
         if (forceKsu && res.code == 14) {

@@ -1,10 +1,12 @@
 package io.github.qimaoww.onepps;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
@@ -37,8 +39,8 @@ public final class SettingsTabView extends FrameLayout {
     }
 
     public static final class State {
-        public String appVersion = "1.2.7";
-        public String headerPill = "v1.2.7";
+        public String appVersion = "1.2.8";
+        public String headerPill = "v1.2.8";
         public String channelLabel = "读取中";
         public int channelColor = 0;
         public String deviceFwLabel = "读取中";
@@ -86,6 +88,7 @@ public final class SettingsTabView extends FrameLayout {
     private SettingRow rowArchiveLimit;
 
     // Group 3: 外观显示
+    private MotionFx.SlidingSegmentTray themeTray;
     private final TextView[] themeSegs = new TextView[3];
 
     // Group 4: 诊断与关于
@@ -148,7 +151,7 @@ public final class SettingsTabView extends FrameLayout {
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         headerVersionPill = new TextView(ctx);
-        headerVersionPill.setText("v1.2.7");
+        headerVersionPill.setText("v1.2.8");
         headerVersionPill.setTextColor(pal.accent);
         headerVersionPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         headerVersionPill.setTypeface(Typeface.DEFAULT_BOLD);
@@ -159,8 +162,10 @@ public final class SettingsTabView extends FrameLayout {
         headerVersionPill.setPadding(dp(12), dp(5), dp(12), dp(5));
         headerVersionPill.setBackground(roundedBox(pal.tint, 13));
         headerVersionPill.setOnClickListener(v -> {
+            MotionFx.hapticTick(v);
             if (host != null) host.onCheckUpdate();
         });
+        MotionFx.attachPressFeedback(headerVersionPill, 0.94f);
         header.addView(headerVersionPill, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -275,14 +280,13 @@ public final class SettingsTabView extends FrameLayout {
         lbl.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(lbl);
 
-        LinearLayout tray = new LinearLayout(ctx);
-        tray.setOrientation(LinearLayout.HORIZONTAL);
-        tray.setPadding(dp(3), dp(3), dp(3), dp(3));
-        tray.setBackground(roundedBox(pal.inset, 13));
+        themeTray = new MotionFx.SlidingSegmentTray(ctx, 10f, false);
+        themeTray.setPadding(dp(3), dp(3), dp(3), dp(3));
+        themeTray.setBackground(roundedBox(pal.inset, 13));
         LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
         tLp.topMargin = dp(11);
-        card.addView(tray, tLp);
+        card.addView(themeTray, tLp);
 
         final String[] labels = {"跟随系统", "浅色", "深色"};
         final int[] modes = {ThemePalette.THEME_SYSTEM, ThemePalette.THEME_LIGHT, ThemePalette.THEME_DARK};
@@ -295,12 +299,14 @@ public final class SettingsTabView extends FrameLayout {
             seg.setGravity(Gravity.CENTER);
             seg.setSingleLine(true);
             seg.setOnClickListener(v -> {
+                MotionFx.hapticTick(v);
                 if (host != null) host.onSelectThemeMode(mode);
             });
+            MotionFx.attachPressFeedback(seg, 0.95f);
             LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             if (i > 0) sLp.leftMargin = dp(3);
-            tray.addView(seg, sLp);
+            themeTray.addView(seg, sLp);
             themeSegs[i] = seg;
         }
 
@@ -409,15 +415,14 @@ public final class SettingsTabView extends FrameLayout {
         rowArchiveLimit.value.setText(s.maxArchives + " 次");
         rowArchiveLimit.value.setTextColor(pal.ink);
 
+        if (themeTray != null) {
+            themeTray.select(s.themeMode, pal.blue, true);
+        }
         for (int i = 0; i < 3; i++) {
             boolean active = (i == s.themeMode);
-            if (active) {
-                themeSegs[i].setBackground(roundedBox(pal.blue, 10));
-                themeSegs[i].setTextColor(Color.WHITE);
-            } else {
-                themeSegs[i].setBackground(null);
-                themeSegs[i].setTextColor(pal.muted);
-            }
+            themeSegs[i].setSelected(active);
+            themeSegs[i].setBackground(null);
+            MotionFx.animateTextColor(themeSegs[i], active ? Color.WHITE : pal.muted, 200L);
         }
 
         rowDiag.row.setEnabled(!s.diagExporting);
@@ -517,7 +522,11 @@ public final class SettingsTabView extends FrameLayout {
         row.addView(chev, cLp);
 
         if (onClick != null) {
-            row.setOnClickListener(v -> onClick.run());
+            row.setOnClickListener(v -> {
+                MotionFx.hapticTick(v);
+                onClick.run();
+            });
+            MotionFx.attachRowFeedback(row);
         }
 
         parent.addView(row, new LinearLayout.LayoutParams(
@@ -562,7 +571,11 @@ public final class SettingsTabView extends FrameLayout {
         row.addView(chev, cLp);
 
         if (onClick != null) {
-            row.setOnClickListener(v -> onClick.run());
+            row.setOnClickListener(v -> {
+                MotionFx.hapticTick(v);
+                onClick.run();
+            });
+            MotionFx.attachRowFeedback(row);
         }
 
         parent.addView(row, new LinearLayout.LayoutParams(
@@ -585,16 +598,18 @@ public final class SettingsTabView extends FrameLayout {
         tvLabel.setSingleLine(true);
         row.addView(tvLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        PillSwitchView sw = new PillSwitchView(ctx, pal);
+        PillSwitchView sw = new PillSwitchView(ctx, pal, label);
         row.addView(sw, new LinearLayout.LayoutParams(dp(46), dp(27)));
 
         View.OnClickListener click = v -> {
+            MotionFx.hapticTick(v);
             boolean next = !sw.isChecked();
             sw.setChecked(next);
             if (cb != null) cb.onToggle(next);
         };
         row.setOnClickListener(click);
         sw.setOnClickListener(click);
+        MotionFx.attachRowFeedback(row);
 
         parent.addView(row, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -689,16 +704,26 @@ public final class SettingsTabView extends FrameLayout {
 
     private static final class PillSwitchView extends View {
         private final ThemePalette pal;
+        private final String a11yLabel;
         private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint thumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF thumbRect = new RectF();
         private boolean checked = false;
+        private boolean initialized = false;
+        private float progress = 0f;
+        private ValueAnimator anim;
 
-        PillSwitchView(Context ctx, ThemePalette pal) {
+        PillSwitchView(Context ctx, ThemePalette pal, String label) {
             super(ctx);
             this.pal = pal;
+            this.a11yLabel = label != null ? label : "开关";
             trackPaint.setStyle(Paint.Style.FILL);
+            shadowPaint.setStyle(Paint.Style.FILL);
+            shadowPaint.setColor(Color.argb(34, 15, 23, 42));
             thumbPaint.setStyle(Paint.Style.FILL);
             thumbPaint.setColor(Color.WHITE);
+            MotionFx.bindSwitchAccessibility(this, a11yLabel, false);
         }
 
         boolean isChecked() {
@@ -706,10 +731,39 @@ public final class SettingsTabView extends FrameLayout {
         }
 
         void setChecked(boolean c) {
-            if (checked != c) {
-                checked = c;
-                invalidate();
+            if (initialized && checked == c) return;
+            boolean firstBind = !initialized;
+            initialized = true;
+            checked = c;
+            MotionFx.bindSwitchAccessibility(this, a11yLabel, checked);
+
+            float target = checked ? 1f : 0f;
+            if (anim != null) {
+                anim.cancel();
+                anim = null;
             }
+            if (firstBind || !isLaidOut() || !MotionFx.animatorsEnabled()) {
+                progress = target;
+                invalidate();
+                return;
+            }
+            anim = ValueAnimator.ofFloat(progress, target);
+            anim.setDuration(230L);
+            anim.setInterpolator(MotionFx.SPRING_POP);
+            anim.addUpdateListener(a -> {
+                progress = (Float) a.getAnimatedValue();
+                invalidate();
+            });
+            anim.start();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (anim != null) {
+                anim.cancel();
+                anim = null;
+            }
+            super.onDetachedFromWindow();
         }
 
         @Override
@@ -718,12 +772,25 @@ public final class SettingsTabView extends FrameLayout {
             int h = getHeight();
             if (w <= 0 || h <= 0) return;
             float r = h / 2f;
-            trackPaint.setColor(checked ? pal.blue : pal.swOff);
+            float clamped = Math.max(0f, Math.min(1f, progress));
+            trackPaint.setColor(MotionFx.evalColor(clamped, pal.swOff, pal.blue));
             canvas.drawRoundRect(0f, 0f, w, h, r, r, trackPaint);
-            float pad = h * 0.12f;
-            float thumbR = (h - pad * 2f) / 2f;
-            float cx = checked ? (w - pad - thumbR) : (pad + thumbR);
-            canvas.drawCircle(cx, r, thumbR, thumbPaint);
+
+            float pad = h * 0.11f;
+            float thumbD = h - pad * 2f;
+            float thumbR = thumbD / 2f;
+            float travel = Math.max(0f, w - pad * 2f - thumbD);
+            float pos = Math.max(-0.04f, Math.min(1.04f, progress));
+            float stretch = (float) Math.sin(clamped * Math.PI) * (thumbD * 0.14f);
+            float cx = pad + thumbR + travel * pos;
+            float halfW = thumbR + stretch * 0.5f;
+            float left = Math.max(pad * 0.5f, cx - halfW);
+            float right = Math.min(w - pad * 0.5f, cx + halfW);
+
+            thumbRect.set(left, pad + 1.5f, right, h - pad + 1.5f);
+            canvas.drawRoundRect(thumbRect, thumbR, thumbR, shadowPaint);
+            thumbRect.set(left, pad, right, h - pad);
+            canvas.drawRoundRect(thumbRect, thumbR, thumbR, thumbPaint);
         }
     }
 }

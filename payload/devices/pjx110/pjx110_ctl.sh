@@ -1,19 +1,21 @@
 #!/system/bin/sh
 # OnePPS — PJX110 (OnePlus Ace 3 Pro / corvette) Zero-Flash PPS & UFCS Controller
-# Dual-mode:
-#   1. KSU Module Linkage: delegates to /data/adb/modules/PJX110_PPS_KSU when active
-#   2. Standalone Root: uses bundled verified pjx110_pps_runtime.ko + zeroflash_profiles.tsv
-# Always shares /data/adb/PJX110_PPS_KSU/ config & boot-guard fuse for seamless switching.
+# Strictly isolated dual-mode:
+#   1. KSU Module Linkage: delegates to /data/adb/modules/PJX110_PPS_KSU & /data/adb/PJX110_PPS_KSU
+#   2. Standalone Root: uses bundled verified .ko + isolated /data/adb/onepps/state/pjx110/
+# Standalone Root NEVER writes to KSU module configs, fuse, pending, logs, or live KSU-loaded .ko.
 
-DEV_DIR="${0%/*}"
+DEV_DIR="${ONEPPS_INPROC_DEV_DIR:-${0%/*}}"
+SHARED_ONEPPS_DIR="/data/adb/onepps"
+CHANNEL_MODE_FILE="$SHARED_ONEPPS_DIR/channel_mode"
 KSU_MOD_DIR="/data/adb/modules/PJX110_PPS_KSU"
-STATE_DIR="/data/adb/PJX110_PPS_KSU"
-LOG_FILE="$STATE_DIR/onepps_runtime.log"
+KSU_STATE_DIR="/data/adb/PJX110_PPS_KSU"
+STANDALONE_STATE_DIR="$SHARED_ONEPPS_DIR/state/pjx110"
 SERVICE_DIR="/data/adb/service.d"
 SERVICE_HOOK="$SERVICE_DIR/onepps_boot.sh"
-BOOT_LOCK="/dev/.onepps_pjx110_boot.lock"
-ZF_DEFERRED="/dev/.onepps_boot_deferred"
-ZF_WATCH_LOCK="/dev/.onepps_boot_watch.lock"
+LEGACY_OPD_HOOK="$SERVICE_DIR/opd2407_pps_boot.sh"
+BOOT_LOCK="/dev/.onepps_standalone_pjx110_boot.lock"
+PJX_ENV_CACHE="/dev/.onepps_pjx110_env_cache_v1"
 
 ZF_KO="$DEV_DIR/pjx110_pps_runtime.ko"
 ZF_PROFILES="$DEV_DIR/zeroflash_profiles.tsv"
@@ -23,18 +25,47 @@ ZF_EXPECTED_KO_REV="8"
 
 ZF_MOD_PARAMS="/sys/module/pjx110_pps_runtime/parameters"
 ZF_DT_PPS="/sys/firmware/devicetree/base/soc/oplus,pps_charge"
-ZF_CONFIG="$STATE_DIR/zeroflash.conf"
-ZF_PENDING="$STATE_DIR/zeroflash.pending"
-ZF_FUSE="$STATE_DIR/zeroflash.fuse"
 UFCS_ROOT="/proc/oplus-votable/UFCS_DISABLE"
-UFCS_CONFIG="$STATE_DIR/ufcs.conf"
+
+[ -n "${CR:-}" ] || CR="$(printf '\r')"
 
 kv() { printf '%s=%s\n' "$1" "$2"; }
 
-log_msg() {
-  mkdir -p "$STATE_DIR" 2>/dev/null || true
-  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG_FILE" 2>/dev/null || true
+read_var() {
+  _rv=""
+  if [ -r "$2" ]; then
+    IFS= read -r _rv < "$2" 2>/dev/null || true
+    _rv="${_rv%"$CR"}"
+  fi
+  eval "$1=\$_rv"
 }
+
+read_node() {
+  _rv=""
+  if [ -r "$1" ]; then
+    IFS= read -r _rv < "$1" 2>/dev/null || true
+    _rv="${_rv%"$CR"}"
+  fi
+  printf '%s\n' "$_rv"
+}
+
+read_saved_channel_mode() {
+  read_var _cm "$CHANNEL_MODE_FILE"
+  case "$_cm" in
+    root|ksu|auto) printf '%s\n' "$_cm" ;;
+    *) printf 'auto\n' ;;
+  esac
+}
+
+# For boot_run/boot_watch invoked directly without env, honor persisted channel_mode.
+if [ "${1:-}" = "boot_run" ] || [ "${1:-}" = "boot_watch" ]; then
+  if [ -z "${ONEPPS_FORCE_STANDALONE:-}" ] && [ -z "${ONEPPS_FORCE_KSU:-}" ]; then
+    case "$(read_saved_channel_mode)" in
+      ksu)  exit 0 ;;
+      root) ONEPPS_FORCE_STANDALONE=1; export ONEPPS_FORCE_STANDALONE ;;
+    esac
+  fi
+fi
 
 ksu_module_active() {
   [ "${ONEPPS_FORCE_STANDALONE:-0}" != "1" ] && \
@@ -49,10 +80,41 @@ ksu_module_supports_turbo() {
   grep -q 'ZF_APPLY_ERR="boost=' "$KSU_MOD_DIR/bin/zeroflash_control.sh" 2>/dev/null
 }
 
-read_node() {
-  if [ -r "$1" ]; then
-    head -n 1 "$1" 2>/dev/null | tr -d '\r'
-  fi
+# Bind state & runtime marker paths strictly to the active channel (ZERO cross-channel sharing)
+if ksu_module_active; then
+  STATE_DIR="$KSU_STATE_DIR"
+  ZF_DEFERRED="/dev/.onepps_boot_deferred"
+  ZF_WATCH_LOCK="/dev/.onepps_boot_watch.lock"
+else
+  STATE_DIR="$STANDALONE_STATE_DIR"
+  ZF_DEFERRED="/dev/.onepps_standalone_pjx110_boot_deferred"
+  ZF_WATCH_LOCK="/dev/.onepps_standalone_pjx110_boot_watch.lock"
+fi
+
+LOG_FILE="$STANDALONE_STATE_DIR/runtime.log"
+ZF_CONFIG="$STATE_DIR/zeroflash.conf"
+ZF_PENDING="$STATE_DIR/zeroflash.pending"
+ZF_FUSE="$STATE_DIR/zeroflash.fuse"
+UFCS_CONFIG="$STATE_DIR/ufcs.conf"
+
+# Pure-standalone migration ONLY when no KSU module directory exists on the device.
+migrate_pure_standalone_once() {
+  [ "$STATE_DIR" = "$STANDALONE_STATE_DIR" ] || return 0
+  [ ! -d "$KSU_MOD_DIR" ] || return 0
+  [ ! -f "$STANDALONE_STATE_DIR/.migrated" ] || return 0
+  mkdir -p "$STANDALONE_STATE_DIR" 2>/dev/null || return 0
+  for _mf in zeroflash.conf ufcs.conf zeroflash.fuse; do
+    if [ ! -e "$STANDALONE_STATE_DIR/$_mf" ] && [ -f "$KSU_STATE_DIR/$_mf" ] && [ ! -L "$KSU_STATE_DIR/$_mf" ]; then
+      cp -f "$KSU_STATE_DIR/$_mf" "$STANDALONE_STATE_DIR/$_mf" 2>/dev/null || true
+    fi
+  done
+  printf '1\n' > "$STANDALONE_STATE_DIR/.migrated" 2>/dev/null || true
+}
+migrate_pure_standalone_once
+
+log_msg() {
+  mkdir -p "$STANDALONE_STATE_DIR" 2>/dev/null || true
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 hash_file() {
@@ -125,10 +187,16 @@ zf_config_read() {
   ZF_CFG_PPS_FIRST=0
   ZF_CFG_BOOST=0
   [ -f "$ZF_CONFIG" ] && [ ! -L "$ZF_CONFIG" ] || return 0
-  _p="$(sed -n 's/^profile=//p' "$ZF_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
-  _b="$(sed -n 's/^boot_apply=//p' "$ZF_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
-  _f="$(sed -n 's/^pps_first=//p' "$ZF_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
-  _bs="$(sed -n 's/^boost=//p' "$ZF_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+  _p=""; _b=""; _f=""; _bs=""
+  while IFS='=' read -r _zk _zv; do
+    _zv="${_zv%"$CR"}"
+    case "$_zk" in
+      profile)    [ -z "$_p" ] && _p="$_zv" ;;
+      boot_apply) [ -z "$_b" ] && _b="$_zv" ;;
+      pps_first)  [ -z "$_f" ] && _f="$_zv" ;;
+      boost)      [ -z "$_bs" ] && _bs="$_zv" ;;
+    esac
+  done < "$ZF_CONFIG"
   case "$_p" in 0|33|55) ZF_CFG_PROFILE="$_p" ;; esac
   case "$_b" in 0|1) ZF_CFG_BOOT_APPLY="$_b" ;; esac
   case "$_f" in 0|1) ZF_CFG_PPS_FIRST="$_f" ;; esac
@@ -143,6 +211,64 @@ zf_config_write() {
   (umask 077; printf 'format=1\nprofile=%s\nboot_apply=%s\npps_first=%s\nboost=%s\n' "$_p" "$_b" "$_f" "$_bs" > "$_tmp") || { rm -f "$_tmp"; return 1; }
   mv -f "$_tmp" "$ZF_CONFIG" || { rm -f "$_tmp"; return 1; }
   sync
+}
+
+disable_ksu_zf_boot_only() {
+  _kcfg="$KSU_STATE_DIR/zeroflash.conf"
+  if [ -f "$_kcfg" ] && [ ! -L "$_kcfg" ]; then
+    _kp="$(sed -n 's/^profile=//p' "$_kcfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _kb="$(sed -n 's/^boot_apply=//p' "$_kcfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _kf="$(sed -n 's/^pps_first=//p' "$_kcfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _kbs="$(sed -n 's/^boost=//p' "$_kcfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    if [ "$_kb" = "1" ]; then
+      case "$_kp" in 0|33|55) ;; *) _kp=0 ;; esac
+      case "$_kf" in 0|1) ;; *) _kf=0 ;; esac
+      case "$_kbs" in 0|1|2) ;; *) _kbs=0 ;; esac
+      _ktmp="${_kcfg}.onepps.$$"
+      if (umask 077; printf 'format=1\nprofile=%s\nboot_apply=0\npps_first=%s\nboost=%s\n' "$_kp" "$_kf" "$_kbs" > "$_ktmp"); then
+        mv -f "$_ktmp" "$_kcfg" 2>/dev/null || rm -f "$_ktmp"
+        sync
+      fi
+    fi
+  fi
+  rm -f "/dev/.onepps_boot_deferred" 2>/dev/null || true
+}
+
+disable_ksu_ufcs_boot_only() {
+  _kucfg="$KSU_STATE_DIR/ufcs.conf"
+  if [ -f "$_kucfg" ] && [ ! -L "$_kucfg" ]; then
+    _kd="$(sed -n 's/^disable=//p' "$_kucfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _kb="$(sed -n 's/^boot_apply=//p' "$_kucfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    if [ "$_kb" = "1" ]; then
+      case "$_kd" in 0|1) ;; *) _kd=0 ;; esac
+      _ktmp="${_kucfg}.onepps.$$"
+      if (umask 077; printf 'format=1\ndisable=%s\nboot_apply=0\n' "$_kd" > "$_ktmp"); then
+        mv -f "$_ktmp" "$_kucfg" 2>/dev/null || rm -f "$_ktmp"
+        sync
+      fi
+    fi
+  fi
+}
+
+disable_standalone_zf_boot_only() {
+  _scfg="$STANDALONE_STATE_DIR/zeroflash.conf"
+  if [ -f "$_scfg" ] && [ ! -L "$_scfg" ]; then
+    _sp="$(sed -n 's/^profile=//p' "$_scfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _sb="$(sed -n 's/^boot_apply=//p' "$_scfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _sf="$(sed -n 's/^pps_first=//p' "$_scfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _sbs="$(sed -n 's/^boost=//p' "$_scfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    if [ "$_sb" = "1" ]; then
+      case "$_sp" in 0|33|55) ;; *) _sp=0 ;; esac
+      case "$_sf" in 0|1) ;; *) _sf=0 ;; esac
+      case "$_sbs" in 0|1|2) ;; *) _sbs=0 ;; esac
+      _stmp="${_scfg}.onepps.$$"
+      if (umask 077; printf 'format=1\nprofile=%s\nboot_apply=0\npps_first=%s\nboost=%s\n' "$_sp" "$_sf" "$_sbs" > "$_stmp"); then
+        mv -f "$_stmp" "$_scfg" 2>/dev/null || rm -f "$_stmp"
+        sync
+      fi
+    fi
+  fi
+  rm -f "/dev/.onepps_standalone_pjx110_boot_deferred" 2>/dev/null || true
 }
 
 zf_lookup_profile() {
@@ -173,12 +299,29 @@ install_service_hook() {
     mkdir -p "$SERVICE_DIR"
     cat > "$SERVICE_HOOK" <<'EOF'
 #!/system/bin/sh
-# OnePPS standalone anti-brick boot hook
-if [ -f /data/adb/modules/PJX110_PPS_KSU/bin/zeroflash_control.sh ] && \
-   [ ! -f /data/adb/modules/PJX110_PPS_KSU/disable ] && \
-   [ ! -f /data/adb/modules/PJX110_PPS_KSU/remove ]; then
-  exit 0
-fi
+# OnePPS standalone anti-brick boot hook (channel-aware)
+CHAN="$(head -n 1 /data/adb/onepps/channel_mode 2>/dev/null | tr -d '\r\n')"
+case "$CHAN" in
+  ksu)
+    exit 0
+    ;;
+  root)
+    export ONEPPS_FORCE_STANDALONE=1
+    ;;
+  *)
+    if [ -f /data/adb/modules/PJX110_PPS_KSU/bin/zeroflash_control.sh ] && \
+       [ ! -f /data/adb/modules/PJX110_PPS_KSU/disable ] && \
+       [ ! -f /data/adb/modules/PJX110_PPS_KSU/remove ]; then
+      exit 0
+    fi
+    if [ -x /data/adb/modules/opd2407_pps/ctl.sh ] && \
+       [ ! -f /data/adb/modules/opd2407_pps/disable ] && \
+       [ ! -f /data/adb/modules/opd2407_pps/remove ]; then
+      exit 0
+    fi
+    export ONEPPS_FORCE_STANDALONE=1
+    ;;
+esac
 CTL="/data/adb/onepps/onepps_ctl.sh"
 if [ -f "$CTL" ]; then
   /system/bin/sh "$CTL" boot_run >/dev/null 2>&1 &
@@ -186,6 +329,9 @@ fi
 exit 0
 EOF
     chmod 755 "$SERVICE_HOOK"
+    if [ -f "$LEGACY_OPD_HOOK" ] && grep -q 'OPD2407-PPS standalone' "$LEGACY_OPD_HOOK" 2>/dev/null; then
+      rm -f "$LEGACY_OPD_HOOK" 2>/dev/null || true
+    fi
     return 0
   fi
   return 1
@@ -193,6 +339,16 @@ EOF
 
 remove_service_hook() {
   rm -f "$SERVICE_HOOK" 2>/dev/null || true
+}
+
+sync_standalone_service_hook() {
+  _zb="$(sed -n 's/^boot_apply=//p' "$STANDALONE_STATE_DIR/zeroflash.conf" 2>/dev/null | head -n 1 | tr -d '\r')"
+  _ub="$(sed -n 's/^boot_apply=//p' "$STANDALONE_STATE_DIR/ufcs.conf" 2>/dev/null | head -n 1 | tr -d '\r')"
+  if [ "$_zb" = "1" ] || [ "$_ub" = "1" ]; then
+    install_service_hook >/dev/null 2>&1 || true
+  else
+    remove_service_hook
+  fi
 }
 
 zf_check_env() {
@@ -251,72 +407,155 @@ zf_check_env() {
   ZF_COMPAT=1
 }
 
+# Fast read-only status check using boot-scoped /dev tmpfs cache for immutable SHA-256 verification.
+# Write/insmod paths (apply_state / boot_run) ALWAYS call full zf_check_env (never this cache).
+zf_check_env_status_fast() {
+  ZF_COMPAT=0; ZF_REASON=""
+  ZF_DTBO_ACTIVE=0; ZF_LOADED=0
+  ZF_ACTIVE_PROFILE=0; ZF_ACTIVE_PPS_FIRST=0; ZF_ACTIVE_BOOST=0
+  ZF_PPS_FULL_VBAT=""; ZF_FUSED=0
+  ZF_MATCH_FIRMWARE=""; ZF_MATCH_TESTED="0"
+
+  [ -f "$ZF_FUSE" ] && ZF_FUSED=1
+  if zf_module_loaded; then
+    ZF_LOADED=1
+    read_var ZF_ACTIVE_PROFILE "$ZF_MOD_PARAMS/profile"
+    read_var ZF_ACTIVE_PPS_FIRST "$ZF_MOD_PARAMS/pps_first"
+    read_var ZF_ACTIVE_BOOST "$ZF_MOD_PARAMS/active_boost"
+    [ -z "$ZF_ACTIVE_BOOST" ] && read_var ZF_ACTIVE_BOOST "$ZF_MOD_PARAMS/boost"
+    read_var ZF_PPS_FULL_VBAT "$ZF_MOD_PARAMS/pps_full_vbat_now"
+    case "$ZF_ACTIVE_PROFILE" in 0|33|55) ;; *) ZF_ACTIVE_PROFILE=0 ;; esac
+    case "$ZF_ACTIVE_PPS_FIRST" in 0|1) ;; *) ZF_ACTIVE_PPS_FIRST=0 ;; esac
+    case "$ZF_ACTIVE_BOOST" in 0|1|2) ;; *) ZF_ACTIVE_BOOST=0 ;; esac
+  fi
+
+  if [ "$ZF_LOADED" = "0" ] && zf_dtbo_has_pps; then
+    ZF_DTBO_ACTIVE=1
+  fi
+
+  read_var _apk_stamp "$SHARED_ONEPPS_DIR/.apk_ver"
+  _want_key="1|${ZF_EXPECTED_KO_SHA}|${ZF_EXPECTED_PROFILES_SHA}|${ZF_EXPECTED_KO_REV}|${_apk_stamp}|${DEV_DIR}"
+  _hit=0
+  if [ -r "$PJX_ENV_CACHE" ] && [ ! -L "$PJX_ENV_CACHE" ]; then
+    _ec_key=""
+    _ec_compat=""; _ec_reason=""; _ec_fw=""; _ec_tst=""
+    while IFS='=' read -r _ek _ev; do
+      _ev="${_ev%"$CR"}"
+      case "$_ek" in
+        KEY)    _ec_key="$_ev" ;;
+        COMPAT) _ec_compat="$_ev" ;;
+        REASON) _ec_reason="$_ev" ;;
+        FW)     _ec_fw="$_ev" ;;
+        TESTED) _ec_tst="$_ev" ;;
+      esac
+    done < "$PJX_ENV_CACHE"
+    if [ "$_ec_key" = "$_want_key" ] && [ -n "$_ec_compat" ]; then
+      ZF_COMPAT="$_ec_compat"
+      ZF_REASON="$_ec_reason"
+      ZF_MATCH_FIRMWARE="$_ec_fw"
+      ZF_MATCH_TESTED="$_ec_tst"
+      _hit=1
+    fi
+  fi
+
+  if [ "$_hit" != "1" ]; then
+    zf_check_env
+    if [ "$ZF_DTBO_ACTIVE" = "0" ]; then
+      _etmp="${PJX_ENV_CACHE}.tmp.$$"
+      if (umask 022; printf 'KEY=%s\nCOMPAT=%s\nREASON=%s\nFW=%s\nTESTED=%s\n' \
+          "$_want_key" "$ZF_COMPAT" "$ZF_REASON" "$ZF_MATCH_FIRMWARE" "$ZF_MATCH_TESTED" > "$_etmp" 2>/dev/null); then
+        mv -f "$_etmp" "$PJX_ENV_CACHE" 2>/dev/null || rm -f "$_etmp" 2>/dev/null || true
+      fi
+    fi
+  elif [ "$ZF_DTBO_ACTIVE" = "1" ]; then
+    ZF_COMPAT=0
+    ZF_REASON="当前已运行 DTBO 模式，请先恢复原厂 DTBO 并重启后再用动态模式"
+  fi
+}
+
 ufcs_emit_pjx() {
   _u_cfg_dis=0; _u_cfg_boot=0
   if [ -f "$UFCS_CONFIG" ] && [ ! -L "$UFCS_CONFIG" ]; then
-    _d="$(sed -n 's/^disable=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
-    _b="$(sed -n 's/^boot_apply=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _d=""; _b=""
+    while IFS='=' read -r _uk _uv; do
+      _uv="${_uv%"$CR"}"
+      case "$_uk" in
+        disable)    [ -z "$_d" ] && _d="$_uv" ;;
+        boot_apply) [ -z "$_b" ] && _b="$_uv" ;;
+      esac
+    done < "$UFCS_CONFIG"
     case "$_d" in 0|1) _u_cfg_dis="$_d" ;; esac
     case "$_b" in 0|1) _u_cfg_boot="$_b" ;; esac
     [ "$_u_cfg_dis" = "1" ] || _u_cfg_boot=0
   fi
   if [ -r "$UFCS_ROOT/status" ] && [ -r "$UFCS_ROOT/force_active" ] && [ -r "$UFCS_ROOT/force_val" ]; then
-    _act="$(read_node "$UFCS_ROOT/force_active")"
-    _val="$(read_node "$UFCS_ROOT/force_val")"
-    _eff="$(sed -n 's/^UFCS_DISABLE: effective=.* type=Set_any v=\([01]\)$/\1/p' "$UFCS_ROOT/status" 2>/dev/null | head -n 1)"
+    read_var _act "$UFCS_ROOT/force_active"
+    read_var _val "$UFCS_ROOT/force_val"
+    _eff=""
+    while IFS= read -r _uln; do
+      _uln="${_uln%"$CR"}"
+      case "$_uln" in
+        UFCS_DISABLE:\ effective=*type=Set_any\ v=*)
+          _eff="${_uln##*v=}"
+          break
+          ;;
+      esac
+    done < "$UFCS_ROOT/status"
+    case "$_eff" in 0|1) ;; *) _eff="0" ;; esac
     _dis=0
     [ "$_act" = "1" ] && [ "$_val" != "0" ] && _dis=1
-    kv cap_ufcs 1
-    kv ufcs_available 1
-    kv ufcs_disabled "$_dis"
-    kv ufcs_effective "${_eff:-0}"
-    kv ufcs_boot "$_u_cfg_boot"
+    printf 'cap_ufcs=1\nufcs_available=1\nufcs_disabled=%s\nufcs_effective=%s\nufcs_boot=%s\n' "$_dis" "${_eff:-0}" "$_u_cfg_boot"
   else
-    kv cap_ufcs 0
-    kv ufcs_available 0
-    kv ufcs_disabled 0
-    kv ufcs_effective 0
-    kv ufcs_boot 0
+    printf 'cap_ufcs=0\nufcs_available=0\nufcs_disabled=0\nufcs_effective=0\nufcs_boot=0\n'
   fi
 }
 
 cmd_status() {
-  kv adapter pjx110
-  kv device_name "一加 Ace 3 Pro · PJX110"
-  kv cap_pps 1
-  kv cap_power_mode discrete
-  kv cap_power_min 0
-  kv cap_power_max 55
-  kv cap_power_presets "0,33,55"
-  kv cap_boost_max 2
-  kv cap_pps_first 1
-  kv cap_dual_cell 1
-  kv ko_name "pjx110_pps_runtime.ko"
-
   _run_mode="apk_standalone"
   _mod_active=0
   _mod_ver=""
   _cap_dtbo=0
+  _disk_rev="$ZF_EXPECTED_KO_REV"
   if ksu_module_active; then
     _run_mode="ksu_linked"
     _mod_active=1
-    if [ -f "$KSU_MOD_DIR/bin/dtbo_state.sh" ]; then
-      _cap_dtbo=1
-    fi
+    [ -f "$KSU_MOD_DIR/bin/dtbo_state.sh" ] && _cap_dtbo=1
     if [ -r "$KSU_MOD_DIR/module.prop" ]; then
-      _mod_ver="$(sed -n 's/^version=//p' "$KSU_MOD_DIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')"
+      while IFS='=' read -r _mk _mv; do
+        if [ "$_mk" = "version" ]; then
+          _mod_ver="${_mv%"$CR"}"
+          break
+        fi
+      done < "$KSU_MOD_DIR/module.prop"
     fi
-    if ! ksu_module_supports_turbo; then
+    _ksu_turbo=0
+    _ksu_has_err=0
+    _ksu_disk_rev=""
+    if [ -r "$KSU_MOD_DIR/bin/zeroflash_control.sh" ]; then
+      while IFS= read -r _kln; do
+        case "$_kln" in
+          *'55:0:0:2'*) _ksu_turbo=1 ;;
+          *'ZF_APPLY_ERR="boost='*) _ksu_has_err=1 ;;
+          ZF_EXPECTED_KO_REV=\"*\"*)
+            _tmp_r="${_kln#ZF_EXPECTED_KO_REV=\"}"
+            _ksu_disk_rev="${_tmp_r%%\"*}"
+            ;;
+        esac
+      done < "$KSU_MOD_DIR/bin/zeroflash_control.sh"
+    fi
+    if [ "$_ksu_turbo" != "1" ] || [ "$_ksu_has_err" != "1" ]; then
       _mod_ver="${_mod_ver:-旧版} · 需升级"
     fi
+    case "$_ksu_disk_rev" in
+      ''|*[!0-9]*)
+        if [ "$_ksu_turbo" = "1" ] && [ "$_ksu_has_err" = "1" ]; then _disk_rev="2"; else _disk_rev="1"; fi
+        ;;
+      *) _disk_rev="$_ksu_disk_rev" ;;
+    esac
   fi
-  kv cap_dtbo "$_cap_dtbo"
-  kv run_mode "$_run_mode"
-  kv mod_active "$_mod_active"
-  kv mod_version "$_mod_ver"
 
   zf_config_read
-  zf_check_env
+  zf_check_env_status_fast
 
   _eff_profile=0
   [ "$ZF_LOADED" = "1" ] && _eff_profile="$ZF_ACTIVE_PROFILE"
@@ -328,27 +567,8 @@ cmd_status() {
   fi
   _led_ok=0
   [ "$_eff_boost" != "0" ] && _led_ok=1
-
-  kv ko_supported "$ZF_COMPAT"
-  kv dtbo_active "$ZF_DTBO_ACTIVE"
-  kv loaded "$ZF_LOADED"
-  kv active_w "$_eff_profile"
-  kv config_w "$ZF_CFG_PROFILE"
-  kv boost "$ZF_CFG_BOOST"
-  kv active_boost "$_eff_boost"
-  kv pps_first "$_eff_first"
-  kv led_filter_ok "$_led_ok"
-  kv pps_full_vbat "${ZF_PPS_FULL_VBAT:-}"
-  kv auto_start "$ZF_CFG_BOOT_APPLY"
-  kv fuse_tripped "$ZF_FUSED"
-  if [ "$ZF_FUSED" = "1" ]; then
-    kv fuse_reason "上次开机加载未正常完成，已自动熔断"
-  else
-    kv fuse_reason ""
-  fi
-  kv matched_firmware "$ZF_MATCH_FIRMWARE"
-  kv hardware_tested "$ZF_MATCH_TESTED"
-  kv incompat_reason "$ZF_REASON"
+  _fuse_reason=""
+  [ "$ZF_FUSED" = "1" ] && _fuse_reason="上次开机加载未正常完成，已自动熔断"
 
   _ko_src="none"
   _ko_rev="0"
@@ -356,25 +576,15 @@ cmd_status() {
   _ko_match="1"
   _ko_need_reboot="0"
   _ko_reboot_reason=""
-  _disk_rev="$ZF_EXPECTED_KO_REV"
-  if [ "$_run_mode" = "ksu_linked" ]; then
-    _ksu_disk_rev="$(sed -n 's/^ZF_EXPECTED_KO_REV="\([0-9]*\)"$/\1/p' "$KSU_MOD_DIR/bin/zeroflash_control.sh" 2>/dev/null | head -n 1 | tr -d '\r')"
-    case "$_ksu_disk_rev" in
-      ''|*[!0-9]*)
-        if ksu_module_supports_turbo; then _disk_rev="2"; else _disk_rev="1"; fi
-        ;;
-      *) _disk_rev="$_ksu_disk_rev" ;;
-    esac
-  fi
 
   if [ "$ZF_LOADED" = "1" ]; then
-    _raw_src="$(read_node "$ZF_MOD_PARAMS/ko_source")"
+    read_var _raw_src "$ZF_MOD_PARAMS/ko_source"
     case "$_raw_src" in
       1) _ko_src="ksu" ;;
       2) _ko_src="apk" ;;
       *) _ko_src="legacy" ;;
     esac
-    _raw_rev="$(read_node "$ZF_MOD_PARAMS/ko_rev")"
+    read_var _raw_rev "$ZF_MOD_PARAMS/ko_rev"
     case "$_raw_rev" in
       ''|*[!0-9]*)
         if [ -r "$ZF_MOD_PARAMS/turbo_ready" ]; then _ko_rev="2"; else _ko_rev="1"; fi
@@ -411,9 +621,9 @@ cmd_status() {
     elif [ "$_ko_match" != "1" ]; then
       _ko_need_reboot="1"
       if [ "$_run_mode" = "apk_standalone" ] && [ "$_ko_src" = "ksu" ]; then
-        _ko_reboot_reason="内存仍运行 KSU 驱动，重启后切至 APK 内置"
+        _ko_reboot_reason="内存仍运行 KSU 驱动，请重启后由独立 Root 独立接管"
       elif [ "$_run_mode" = "ksu_linked" ] && [ "$_ko_src" = "apk" ]; then
-        _ko_reboot_reason="内存仍运行 APK 驱动，重启后切回 KSU 模块"
+        _ko_reboot_reason="内存仍运行 APK 驱动，请重启后切回 KSU 模块"
       else
         _ko_reboot_reason="内核驱动来源与通道不一致，请重启重新加载"
       fi
@@ -423,22 +633,21 @@ cmd_status() {
     _ko_reboot_reason="KSU 模块驱动版本较旧（r${_disk_rev}），建议升级模块至 v1.3.0-rc9+ 或切至独立 Root"
   fi
 
-  kv ko_loaded_source "$_ko_src"
-  kv ko_loaded_rev "$_ko_rev"
-  kv ko_expected_rev "$ZF_EXPECTED_KO_REV"
-  kv ko_is_latest "$_ko_is_latest"
-  kv ko_channel_match "$_ko_match"
-  kv ko_need_reboot "$_ko_need_reboot"
-  kv ko_reboot_reason "$_ko_reboot_reason"
-
   _boot_def="0"
   _boot_def_reason=""
   if [ "$ZF_LOADED" = "0" ] && [ "$ZF_FUSED" = "0" ] && [ "$ZF_CFG_BOOT_APPLY" = "1" ] && [ "$ZF_CFG_PROFILE" != "0" ] && [ -f "$ZF_DEFERRED" ]; then
     _boot_def="1"
     _boot_def_reason="开机时正在快充，拔线后自动启用 $(zf_deferred_label "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST")"
   fi
-  kv boot_deferred "$_boot_def"
-  kv boot_deferred_reason "$_boot_def_reason"
+
+  printf 'adapter=pjx110\ndevice_name=一加 Ace 3 Pro · PJX110\ncap_pps=1\ncap_power_mode=discrete\ncap_power_min=0\ncap_power_max=55\ncap_power_presets=0,33,55\ncap_boost_max=2\ncap_pps_first=1\ncap_dual_cell=1\nko_name=pjx110_pps_runtime.ko\ncap_dtbo=%s\nrun_mode=%s\nmod_active=%s\nmod_version=%s\nko_supported=%s\ndtbo_active=%s\nloaded=%s\nactive_w=%s\nconfig_w=%s\nboost=%s\nactive_boost=%s\npps_first=%s\nled_filter_ok=%s\npps_full_vbat=%s\nauto_start=%s\nfuse_tripped=%s\nfuse_reason=%s\nmatched_firmware=%s\nhardware_tested=%s\nincompat_reason=%s\nko_loaded_source=%s\nko_loaded_rev=%s\nko_expected_rev=%s\nko_is_latest=%s\nko_channel_match=%s\nko_need_reboot=%s\nko_reboot_reason=%s\nboot_deferred=%s\nboot_deferred_reason=%s\n' \
+    "$_cap_dtbo" "$_run_mode" "$_mod_active" "$_mod_ver" \
+    "$ZF_COMPAT" "$ZF_DTBO_ACTIVE" "$ZF_LOADED" "$_eff_profile" "$ZF_CFG_PROFILE" \
+    "$ZF_CFG_BOOST" "$_eff_boost" "$_eff_first" "$_led_ok" "${ZF_PPS_FULL_VBAT:-}" \
+    "$ZF_CFG_BOOT_APPLY" "$ZF_FUSED" "$_fuse_reason" "$ZF_MATCH_FIRMWARE" \
+    "$ZF_MATCH_TESTED" "$ZF_REASON" "$_ko_src" "$_ko_rev" "$ZF_EXPECTED_KO_REV" \
+    "$_ko_is_latest" "$_ko_match" "$_ko_need_reboot" "$_ko_reboot_reason" \
+    "$_boot_def" "$_boot_def_reason"
 
   ufcs_emit_pjx
 }
@@ -447,9 +656,16 @@ apply_state() {
   _target="$1"; _boot="$2"; _first="$3"; _boost="$4"
   [ "$_target" = "0" ] && { _boot=0; _boost=0; }
 
-  # If KSU module is active, delegate directly to its zeroflash_control.sh for 100% sync
+  # 1. KSU Module Linkage path (strictly isolated from standalone state)
   if ksu_module_active; then
-    remove_service_hook
+    if zf_module_loaded && [ "$(read_node "$ZF_MOD_PARAMS/ko_source")" = "2" ]; then
+      echo "当前内存仍驻留 APK 独立驱动，请先重启手机后再切回 KSU 模块" >&2
+      return 1
+    fi
+    if [ "$_boot" = "1" ]; then
+      disable_standalone_zf_boot_only
+      remove_service_hook
+    fi
     if [ "$_boost" = "2" ] && ! ksu_module_supports_turbo; then
       echo "当前 KSU 模块版本过旧（rc1–rc5 不支持极速热切），请升级模块至 v1.3.0-rc6+ 并重启手机，或卸载旧模块" >&2
       return 1
@@ -486,7 +702,7 @@ apply_state() {
     return 0
   fi
 
-  # Standalone Root path
+  # 2. Standalone Root path (strictly isolated under /data/adb/onepps/state/pjx110/)
   zf_check_env
   if [ "$ZF_DTBO_ACTIVE" = "1" ] || [ "$ZF_COMPAT" != "1" ]; then
     echo "${ZF_REASON:-当前固件不适用动态模式}" >&2
@@ -494,6 +710,13 @@ apply_state() {
   fi
 
   if [ "$ZF_LOADED" = "1" ]; then
+    # Strict runtime isolation: refuse mutating a KSU-loaded or legacy .ko from standalone Root!
+    _loaded_src="$(read_node "$ZF_MOD_PARAMS/ko_source")"
+    if [ "$_loaded_src" != "2" ]; then
+      echo "当前内存仍驻留 KSU 模块驱动，为避免影响模块，请先重启手机后再由独立 Root 启用" >&2
+      return 1
+    fi
+
     _cur_p="$(read_node "$ZF_MOD_PARAMS/profile")"
     _cur_f="$(read_node "$ZF_MOD_PARAMS/pps_first")"
     _cur_b="$(read_node "$ZF_MOD_PARAMS/boost")"
@@ -593,11 +816,11 @@ apply_state() {
   rm -f "$ZF_FUSE" "$ZF_DEFERRED"
   zf_config_write "$_target" "$_boot" "$_first" "$_boost" || { echo "保存配置失败" >&2; return 1; }
   if [ "$_boot" = "1" ]; then
+    # Enforce boot mutual exclusion: KSU module must not also auto-load on reboot.
+    disable_ksu_zf_boot_only
     install_service_hook >/dev/null 2>&1 || true
   else
-    # Keep hook only if UFCS boot_apply is enabled
-    _ub="$(sed -n 's/^boot_apply=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
-    [ "$_ub" = "1" ] || remove_service_hook
+    sync_standalone_service_hook
   fi
   log_msg "STANDALONE_SET OK: profile=${_target} boot=${_boot} pps_first=${_first} boost=${_boost}"
   if [ "$_target" = "0" ]; then
@@ -681,10 +904,13 @@ cmd_set_autoboot() {
 cmd_clear_fuse() {
   if ksu_module_active; then
     /system/bin/sh "$KSU_MOD_DIR/bin/zeroflash_control.sh" clear_fuse >/dev/null 2>&1 || true
+    log_msg "KSU FUSE CLEARED"
+    echo "已清除开机熔断标记"
+    return 0
   fi
   rm -f "$ZF_FUSE" "$ZF_PENDING" "$ZF_DEFERRED" 2>/dev/null || true
   sync
-  log_msg "FUSE CLEARED"
+  log_msg "STANDALONE FUSE CLEARED"
   echo "已清除开机熔断标记"
 }
 
@@ -720,12 +946,17 @@ cmd_set_ufcs() {
     printf '0\n' > "$UFCS_ROOT/force_active" || return 1
   fi
   mkdir -p "$STATE_DIR" 2>/dev/null || true
-  printf 'format=1\ndisable=%s\nboot_apply=%s\n' "$_dis" "$_boot" > "$UFCS_CONFIG"
-  chmod 644 "$UFCS_CONFIG" 2>/dev/null || true
+  _utmp="$UFCS_CONFIG.tmp.$$"
+  (umask 077; printf 'format=1\ndisable=%s\nboot_apply=%s\n' "$_dis" "$_boot" > "$_utmp") || { rm -f "$_utmp"; return 1; }
+  mv -f "$_utmp" "$UFCS_CONFIG" || { rm -f "$_utmp"; return 1; }
+  sync
   if [ "$_boot" = "1" ]; then
+    disable_ksu_ufcs_boot_only
     install_service_hook >/dev/null 2>&1 || true
+  else
+    sync_standalone_service_hook
   fi
-  log_msg "UFCS SET: disable=${_dis} boot=${_boot}"
+  log_msg "STANDALONE UFCS SET: disable=${_dis} boot=${_boot}"
   if [ "$_dis" = "1" ]; then echo "已关闭 UFCS 协议"; else echo "已恢复系统默认 UFCS"; fi
 }
 
@@ -744,11 +975,12 @@ cmd_boot_run() {
   fi
 
   if [ -e "$ZF_PENDING" ]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
     (umask 077; printf 'tripped=1\nreason=previous_boot_incomplete\n' > "$ZF_FUSE") || true
     rm -f "$ZF_PENDING"
     zf_config_read
     zf_config_write "$ZF_CFG_PROFILE" 0 "$ZF_CFG_PPS_FIRST" "$ZF_CFG_BOOST" || true
-    remove_service_hook
+    sync_standalone_service_hook
     sync
     log_msg "FUSE TRIPPED: previous boot did not clear pending sentinel"
     exit 0
@@ -765,7 +997,7 @@ cmd_boot_run() {
   [ "$(getprop sys.boot_completed)" = "1" ] || exit 0
   sleep 2
 
-  # Apply saved UFCS disable if requested
+  # Apply saved standalone UFCS disable if requested
   if [ -f "$UFCS_CONFIG" ] && [ ! -L "$UFCS_CONFIG" ]; then
     _ud="$(sed -n 's/^disable=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
     _ub="$(sed -n 's/^boot_apply=//p' "$UFCS_CONFIG" 2>/dev/null | head -n 1 | tr -d '\r')"
@@ -785,10 +1017,11 @@ cmd_boot_run() {
   if zf_fast_charge_active; then
     (umask 022; printf 'state=waiting_unplug\nprofile=%s\nboost=%s\nsource=apk\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_DEFERRED") 2>/dev/null || true
     log_msg "BOOT DEFERRED: fast charge active, spawning boot_watch"
-    /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
+    ONEPPS_FORCE_STANDALONE=1 /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
     exit 0
   fi
 
+  mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
   (umask 077; printf 'profile=%s\nboost=%s\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_PENDING") || exit 0
   sync
   log_msg "BOOT INSMOD: profile=${ZF_CFG_PROFILE} pps_first=${ZF_CFG_PPS_FIRST} boost=${ZF_CFG_BOOST}"
@@ -808,7 +1041,7 @@ cmd_boot_run() {
     if zf_fast_charge_active || dmesg 2>/dev/null | tail -n 30 | grep -q 'fast charge active'; then
       (umask 022; printf 'state=waiting_unplug\nprofile=%s\nboost=%s\nsource=apk\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_DEFERRED") 2>/dev/null || true
       log_msg "BOOT DEFERRED (race): fast charge active during insmod, spawning boot_watch"
-      /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
+      ONEPPS_FORCE_STANDALONE=1 /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
     else
       log_msg "BOOT INSMOD FAILED"
     fi
@@ -829,7 +1062,8 @@ cmd_boot_watch() {
 
   _i=0
   while [ "$_i" -lt 28800 ]; do
-    if ksu_module_active; then
+    if [ "$(read_saved_channel_mode)" = "ksu" ] || ksu_module_active; then
+      rm -f "$ZF_DEFERRED" 2>/dev/null || true
       exit 0
     fi
     if [ -e "$ZF_FUSE" ] || zf_module_loaded || zf_dtbo_has_pps; then
@@ -849,6 +1083,7 @@ cmd_boot_watch() {
           rm -f "$ZF_DEFERRED" 2>/dev/null || true
           exit 0
         fi
+        mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
         (umask 077; printf 'profile=%s\nboost=%s\n' "$ZF_CFG_PROFILE" "$ZF_CFG_BOOST" > "$ZF_PENDING") || exit 0
         sync
         if insmod "$ZF_KO" \
@@ -884,7 +1119,7 @@ cmd_logs() {
   dmesg 2>/dev/null | grep -Ei 'pjx110_pps_runtime|OPLUS_CHG\[(CPA|PPS|UFCS)\]|oplus_third_pps_target_voltage_check|voltage_cell1' | tail -n 32
   if [ -f "$LOG_FILE" ]; then
     echo ""
-    echo "=== OnePPS 运行记录 ==="
+    echo "=== OnePPS 独立运行记录 ==="
     tail -n 20 "$LOG_FILE"
   fi
 }
@@ -941,7 +1176,8 @@ cmd_diag_ext() {
   kv ksu_profiles_sha256 "$([ -f "$KSU_MOD_DIR/ko/zeroflash_profiles.tsv" ] && hash_file "$KSU_MOD_DIR/ko/zeroflash_profiles.tsv" || echo missing)"
   kv apk_ko_sha256 "$([ -f "$ZF_KO" ] && hash_file "$ZF_KO" || echo missing)"
   kv apk_profiles_sha256 "$([ -f "$ZF_PROFILES" ] && hash_file "$ZF_PROFILES" || echo missing)"
-  kv apk_payload_stamp "$(read_node /data/adb/onepps/.apk_ver)"
+  kv apk_payload_stamp "$(read_node "$SHARED_ONEPPS_DIR/.apk_ver")"
+  kv channel_mode_file "$(read_saved_channel_mode)"
   kv ksu_mod_disable "$([ -f "$KSU_MOD_DIR/disable" ] && echo 1 || echo 0)"
   kv ksu_mod_remove "$([ -f "$KSU_MOD_DIR/remove" ] && echo 1 || echo 0)"
   kv service_hook_exists "$([ -f "$SERVICE_HOOK" ] && echo 1 || echo 0)"
@@ -963,11 +1199,16 @@ cmd_diag_ext() {
   fi
 
   diag_dump_file "ksu_module_prop" "$KSU_MOD_DIR/module.prop" 20
-  diag_dump_file "zeroflash_conf" "$ZF_CONFIG" 20
-  diag_dump_file "ufcs_conf" "$UFCS_CONFIG" 20
-  diag_dump_file "zeroflash_fuse" "$ZF_FUSE" 20
-  diag_dump_file "zeroflash_pending" "$ZF_PENDING" 20
-  diag_dump_file "boot_deferred" "$ZF_DEFERRED" 20
+  diag_dump_file "standalone_zeroflash_conf" "$STANDALONE_STATE_DIR/zeroflash.conf" 20
+  diag_dump_file "standalone_ufcs_conf" "$STANDALONE_STATE_DIR/ufcs.conf" 20
+  diag_dump_file "standalone_zeroflash_fuse" "$STANDALONE_STATE_DIR/zeroflash.fuse" 20
+  diag_dump_file "standalone_zeroflash_pending" "$STANDALONE_STATE_DIR/zeroflash.pending" 20
+  diag_dump_file "standalone_boot_deferred" "/dev/.onepps_standalone_pjx110_boot_deferred" 20
+  diag_dump_file "ksu_zeroflash_conf" "$KSU_STATE_DIR/zeroflash.conf" 20
+  diag_dump_file "ksu_ufcs_conf" "$KSU_STATE_DIR/ufcs.conf" 20
+  diag_dump_file "ksu_zeroflash_fuse" "$KSU_STATE_DIR/zeroflash.fuse" 20
+  diag_dump_file "ksu_zeroflash_pending" "$KSU_STATE_DIR/zeroflash.pending" 20
+  diag_dump_file "ksu_boot_deferred" "/dev/.onepps_boot_deferred" 20
 
   echo ""
   echo "=== DIAG_DMESG ==="
@@ -981,8 +1222,8 @@ cmd_diag_ext() {
 
   echo ""
   echo "=== DIAG_RUNTIME_LOG ==="
-  diag_dump_file "onepps_runtime_log" "$LOG_FILE" 120
-  diag_dump_file "zeroflash_log" "$STATE_DIR/zeroflash.log" 80
+  diag_dump_file "standalone_runtime_log" "$LOG_FILE" 120
+  diag_dump_file "ksu_zeroflash_log" "$KSU_STATE_DIR/zeroflash.log" 80
 }
 
 cmd_dtbo_require() {
@@ -1051,7 +1292,7 @@ cmd_reboot() {
   /system/bin/svc power reboot 2>/dev/null || /system/bin/reboot
 }
 
-if [ "${1:-status}" != "boot_run" ] && [ "${ONEPPS_FORCE_KSU:-0}" = "1" ] && ! ksu_module_active; then
+if [ "${1:-status}" != "boot_run" ] && [ "${1:-status}" != "boot_watch" ] && [ "${ONEPPS_FORCE_KSU:-0}" = "1" ] && ! ksu_module_active; then
   echo "未检测到 PJX110-PPS-KSU 模块，请先启用或切至「独立 Root」" >&2
   exit 14
 fi

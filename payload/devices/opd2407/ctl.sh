@@ -1,35 +1,83 @@
 #!/system/bin/sh
-# OPD2407-PPS unified control backend for both KSU module and Standalone Root APK
-# Shared config/fuse under /data/adb/opd2407_pps/ for seamless KSU <-> APK linkage.
+# OPD2407-PPS control backend for OnePPS Standalone Root APK
+# Strictly isolated under /data/adb/onepps/state/opd2407/ when running standalone
+# (NEVER mutates /data/adb/opd2407_pps/ or KSU module config.sh).
 # Zero partition flashing; 4-layer anti-brick boot protection + SHA-256 verification.
 
 MODDIR="${0%/*}"
-SHARED_DIR="/data/adb/opd2407_pps"
+SHARED_ONEPPS_DIR="/data/adb/onepps"
+CHANNEL_MODE_FILE="$SHARED_ONEPPS_DIR/channel_mode"
+KSU_STATE_DIR="/data/adb/opd2407_pps"
+STANDALONE_STATE_DIR="$SHARED_ONEPPS_DIR/state/opd2407"
 KSU_MOD_DIR="/data/adb/modules/opd2407_pps"
-CFG="$SHARED_DIR/config.sh"
-LOG="$SHARED_DIR/runtime.log"
 SHA_FILE="$MODDIR/ko.sha256"
-PENDING_FILE="$SHARED_DIR/boot_pending"
-TRIPPED_FILE="$SHARED_DIR/boot_tripped"
 SERVICE_DIR="/data/adb/service.d"
-SERVICE_HOOK="$SERVICE_DIR/opd2407_pps_boot.sh"
-BOOT_LOCK="/dev/.opd2407_pps_boot.lock"
+SERVICE_HOOK="$SERVICE_DIR/onepps_boot.sh"
+LEGACY_OPD_HOOK="$SERVICE_DIR/opd2407_pps_boot.sh"
 KO_META_FILE="/dev/.onepps_opd2407_ko_meta"
-BOOT_DEFERRED="/dev/.onepps_opd2407_boot_deferred"
-BOOT_WATCH_LOCK="/dev/.onepps_opd2407_boot_watch.lock"
 MODULE_NAME="opd2407_pps_cpa"
 
 BOOT_SETTLE_SEC=15
 WATCH_WINDOW_SEC=20
 
 PPS_MAX_W=55
-AUTO_START=1
+AUTO_START=0
 BOOST=0
+
+[ -n "${CR:-}" ] || CR="$(printf '\r')"
+
+read_node() {
+  _rv=""
+  if [ -r "$1" ]; then
+    IFS= read -r _rv < "$1" 2>/dev/null || true
+    _rv="${_rv%"$CR"}"
+  fi
+  printf '%s\n' "$_rv"
+}
+
+read_saved_channel_mode() {
+  _cm=""
+  if [ -r "$CHANNEL_MODE_FILE" ]; then
+    IFS= read -r _cm < "$CHANNEL_MODE_FILE" 2>/dev/null || true
+    _cm="${_cm%"$CR"}"
+  fi
+  case "$_cm" in
+    root|ksu|auto) printf '%s\n' "$_cm" ;;
+    *) printf 'auto\n' ;;
+  esac
+}
+
+if [ "${1:-}" = "boot_run" ] || [ "${1:-}" = "boot_watch" ]; then
+  if [ -z "${ONEPPS_FORCE_STANDALONE:-}" ] && [ -z "${ONEPPS_FORCE_KSU:-}" ]; then
+    case "$(read_saved_channel_mode)" in
+      ksu)  exit 0 ;;
+      root) ONEPPS_FORCE_STANDALONE=1; export ONEPPS_FORCE_STANDALONE ;;
+    esac
+  fi
+fi
 
 ksu_module_active() {
   [ "${ONEPPS_FORCE_STANDALONE:-0}" != "1" ] && \
   [ -x "$KSU_MOD_DIR/ctl.sh" ] && [ ! -f "$KSU_MOD_DIR/disable" ] && [ ! -f "$KSU_MOD_DIR/remove" ]
 }
+
+if ksu_module_active; then
+  STATE_DIR="$KSU_STATE_DIR"
+  BOOT_LOCK="/dev/.opd2407_pps_boot.lock"
+  BOOT_DEFERRED="/dev/.onepps_opd2407_boot_deferred"
+  BOOT_WATCH_LOCK="/dev/.onepps_opd2407_boot_watch.lock"
+else
+  STATE_DIR="$STANDALONE_STATE_DIR"
+  BOOT_LOCK="/dev/.onepps_standalone_opd2407_boot.lock"
+  BOOT_DEFERRED="/dev/.onepps_standalone_opd2407_boot_deferred"
+  BOOT_WATCH_LOCK="/dev/.onepps_standalone_opd2407_boot_watch.lock"
+fi
+
+CFG="$STATE_DIR/config.sh"
+LOG="$STATE_DIR/runtime.log"
+PENDING_FILE="$STATE_DIR/boot_pending"
+TRIPPED_FILE="$STATE_DIR/boot_tripped"
+UFCS_CFG="$STATE_DIR/ufcs.conf"
 
 get_run_mode() {
   if ksu_module_active; then
@@ -39,21 +87,28 @@ get_run_mode() {
   fi
 }
 
-ensure_shared_dir() {
-  mkdir -p "$SHARED_DIR" 2>/dev/null || true
-  # One-time migration of legacy KSU module config.sh -> shared config.sh
-  if [ ! -f "$CFG" ] && [ -f "$KSU_MOD_DIR/config.sh" ]; then
+ensure_state_dir() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  # One-time migration for pure-standalone users ONLY when KSU module is NOT installed
+  if [ "$STATE_DIR" = "$STANDALONE_STATE_DIR" ] && [ ! -d "$KSU_MOD_DIR" ] && [ ! -f "$STANDALONE_STATE_DIR/.migrated" ]; then
+    for _mf in config.sh ufcs.conf boot_tripped; do
+      if [ ! -e "$STANDALONE_STATE_DIR/$_mf" ] && [ -f "$KSU_STATE_DIR/$_mf" ] && [ ! -L "$KSU_STATE_DIR/$_mf" ]; then
+        cp -f "$KSU_STATE_DIR/$_mf" "$STANDALONE_STATE_DIR/$_mf" 2>/dev/null || true
+      fi
+    done
+    printf '1\n' > "$STANDALONE_STATE_DIR/.migrated" 2>/dev/null || true
+  elif [ "$STATE_DIR" = "$KSU_STATE_DIR" ] && [ ! -f "$CFG" ] && [ -f "$KSU_MOD_DIR/config.sh" ]; then
     cp -f "$KSU_MOD_DIR/config.sh" "$CFG" 2>/dev/null || true
   fi
 }
 
 log() {
-  ensure_shared_dir
+  ensure_state_dir
   echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
 }
 
 load_cfg() {
-  ensure_shared_dir
+  ensure_state_dir
   PPS_MAX_W=55
   if ksu_module_active; then
     AUTO_START=1
@@ -73,7 +128,7 @@ load_cfg() {
   fi
   case "$AUTO_START" in
     0|1) ;;
-    *) AUTO_START=1 ;;
+    *) AUTO_START=0 ;;
   esac
   case "$BOOST" in
     0|1) ;;
@@ -82,17 +137,49 @@ load_cfg() {
 }
 
 save_cfg() {
-  ensure_shared_dir
-  cat > "$CFG" <<EOF
-# OPD2407-PPS 共享运行时配置（KSU 模块与 APK 双向同步）
+  ensure_state_dir
+  _tmp="$CFG.tmp.$$"
+  cat > "$_tmp" <<EOF
+# OPD2407-PPS runtime config ($(get_run_mode))
 PPS_MAX_W=${PPS_MAX_W}
 AUTO_START=${AUTO_START}
 BOOST=${BOOST}
 EOF
-  chmod 644 "$CFG" 2>/dev/null || true
+  chmod 644 "$_tmp" 2>/dev/null || true
+  mv -f "$_tmp" "$CFG" 2>/dev/null || { rm -f "$_tmp"; return 1; }
+  sync
   if ksu_module_active && [ -d "$KSU_MOD_DIR" ]; then
     cp -f "$CFG" "$KSU_MOD_DIR/config.sh" 2>/dev/null || true
   fi
+}
+
+disable_ksu_opd_autostart_only() {
+  _kcfg="$KSU_STATE_DIR/config.sh"
+  _kw="55"; _ka=""; _kbs="0"
+  _need=0
+  if [ -f "$_kcfg" ] && [ ! -L "$_kcfg" ]; then
+    _kw="$(sed -n 's/^PPS_MAX_W=//p' "$_kcfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _ka="$(sed -n 's/^AUTO_START=//p' "$_kcfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    _kbs="$(sed -n 's/^BOOST=//p' "$_kcfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+    [ "$_ka" = "1" ] && _need=1
+  elif [ -x "$KSU_MOD_DIR/ctl.sh" ] && [ ! -f "$KSU_MOD_DIR/disable" ] && [ ! -f "$KSU_MOD_DIR/remove" ]; then
+    _need=1
+  fi
+  if [ "$_need" = "1" ]; then
+    case "$_kw" in ''|*[!0-9]*) _kw="55" ;; esac
+    case "$_kbs" in 0|1) ;; *) _kbs="0" ;; esac
+    mkdir -p "$KSU_STATE_DIR" 2>/dev/null || true
+    _ktmp="${_kcfg}.onepps.$$"
+    if printf '# OPD2407-PPS runtime config\nPPS_MAX_W=%s\nAUTO_START=0\nBOOST=%s\n' "$_kw" "$_kbs" > "$_ktmp"; then
+      chmod 644 "$_ktmp" 2>/dev/null || true
+      mv -f "$_ktmp" "$_kcfg" 2>/dev/null || rm -f "$_ktmp"
+      if [ -d "$KSU_MOD_DIR" ]; then
+        cp -f "$_kcfg" "$KSU_MOD_DIR/config.sh" 2>/dev/null || true
+      fi
+      sync
+    fi
+  fi
+  rm -f "/dev/.onepps_opd2407_boot_deferred" 2>/dev/null || true
 }
 
 is_loaded() {
@@ -136,14 +223,13 @@ fast_charge_active() {
   return 1
 }
 
-read_node() {
-  if [ -r "$1" ]; then
-    cat "$1" 2>/dev/null | head -n 1 | tr -d '\r'
-  fi
-}
-
 extract_bracket() {
-  printf '%s\n' "$1" | sed -n 's/.*\[\([^]]*\)\].*/\1/p'
+  case "$1" in
+    *'['*']'*)
+      _eb="${1#*'['}"
+      printf '%s\n' "${_eb%%']'*}"
+      ;;
+  esac
 }
 
 verify_ko_hash() {
@@ -165,18 +251,39 @@ install_service_hook() {
     mkdir -p "$SERVICE_DIR"
     cat > "$SERVICE_HOOK" <<'EOF'
 #!/system/bin/sh
-# OPD2407-PPS standalone anti-brick boot hook (auto-skips if KSU module is active)
-KSU_CTL="/data/adb/modules/opd2407_pps/ctl.sh"
-if [ -x "$KSU_CTL" ] && [ ! -f /data/adb/modules/opd2407_pps/disable ] && [ ! -f /data/adb/modules/opd2407_pps/remove ]; then
-  exit 0
-fi
-CTL="/data/adb/opd2407_pps/ctl.sh"
+# OnePPS standalone anti-brick boot hook (channel-aware)
+CHAN="$(head -n 1 /data/adb/onepps/channel_mode 2>/dev/null | tr -d '\r\n')"
+case "$CHAN" in
+  ksu)
+    exit 0
+    ;;
+  root)
+    export ONEPPS_FORCE_STANDALONE=1
+    ;;
+  *)
+    if [ -f /data/adb/modules/PJX110_PPS_KSU/bin/zeroflash_control.sh ] && \
+       [ ! -f /data/adb/modules/PJX110_PPS_KSU/disable ] && \
+       [ ! -f /data/adb/modules/PJX110_PPS_KSU/remove ]; then
+      exit 0
+    fi
+    if [ -x /data/adb/modules/opd2407_pps/ctl.sh ] && \
+       [ ! -f /data/adb/modules/opd2407_pps/disable ] && \
+       [ ! -f /data/adb/modules/opd2407_pps/remove ]; then
+      exit 0
+    fi
+    export ONEPPS_FORCE_STANDALONE=1
+    ;;
+esac
+CTL="/data/adb/onepps/onepps_ctl.sh"
 if [ -f "$CTL" ]; then
   /system/bin/sh "$CTL" boot_run >/dev/null 2>&1 &
 fi
 exit 0
 EOF
     chmod 755 "$SERVICE_HOOK"
+    if [ -f "$LEGACY_OPD_HOOK" ] && grep -q 'OPD2407-PPS standalone' "$LEGACY_OPD_HOOK" 2>/dev/null; then
+      rm -f "$LEGACY_OPD_HOOK" 2>/dev/null || true
+    fi
     return 0
   fi
   return 1
@@ -184,10 +291,22 @@ EOF
 
 remove_service_hook() {
   rm -f "$SERVICE_HOOK" 2>/dev/null || true
+  if [ -f "$LEGACY_OPD_HOOK" ] && grep -q 'OPD2407-PPS standalone' "$LEGACY_OPD_HOOK" 2>/dev/null; then
+    rm -f "$LEGACY_OPD_HOOK" 2>/dev/null || true
+  fi
+}
+
+sync_standalone_service_hook() {
+  _ab="$(sed -n 's/^AUTO_START=//p' "$STANDALONE_STATE_DIR/config.sh" 2>/dev/null | head -n 1 | tr -d '\r')"
+  _ub="$(sed -n 's/^boot_apply=//p' "$STANDALONE_STATE_DIR/ufcs.conf" 2>/dev/null | head -n 1 | tr -d '\r')"
+  if [ "$_ab" = "1" ] || [ "$_ub" = "1" ]; then
+    install_service_hook >/dev/null 2>&1 || true
+  else
+    remove_service_hook
+  fi
 }
 
 set_cooldown_force() {
-  # Used only when toggling boost live while fast-charging cannot rmmod/insmod
   if [ "$1" = "1" ]; then
     if [ -w /proc/oplus-votable/COOL_DOWN/force_val ] && [ -w /proc/oplus-votable/COOL_DOWN/force_active ]; then
       echo 0 > /proc/oplus-votable/COOL_DOWN/force_val 2>/dev/null || true
@@ -491,12 +610,10 @@ cmd_set_boost() {
     exit 0
   fi
 
-  # Update live module parameter immediately (flips LED_ON_VOTER filter without unplugging)
   if [ -w "/sys/module/${MODULE_NAME}/parameters/boost" ]; then
     echo "$VAL" > "/sys/module/${MODULE_NAME}/parameters/boost" 2>/dev/null || true
   fi
 
-  # If not actively fast-charging, cleanly reload .ko so COOL_DOWN vote & LED_ON_VOTER revoke run natively
   PPS_ING="$(read_node /sys/class/oplus_chg/battery/ppschg_ing)"
   FAST_CHG="$(read_node /sys/class/oplus_chg/battery/fast_charge)"
   if [ "${PPS_ING:-0}" = "0" ] && [ "${FAST_CHG:-0}" = "0" ]; then
@@ -517,7 +634,6 @@ cmd_set_boost() {
     fi
   fi
 
-  # While actively fast-charging: apply live COOL_DOWN force + live LED_ON filter without unplugging
   set_cooldown_force "$VAL"
   log "BOOST=${VAL} applied live while charging"
   if [ "$VAL" = "1" ]; then
@@ -564,19 +680,23 @@ cmd_set_autoboot() {
   if [ "$VAL" = "1" ]; then
     rm -f "$TRIPPED_FILE" "$PENDING_FILE" 2>/dev/null || true
     if ksu_module_active; then
-      # KSU module service.sh owns boot; remove duplicate service.d hook if any
       remove_service_hook
       log "AUTOBOOT ON (ksu_linked + 4-layer fuse)"
       echo "已开启开机自启（KSU 模块联动 + 熔断保护）"
-    elif install_service_hook; then
-      log "AUTOBOOT ON (standalone service.d + 4-layer fuse)"
-      echo "已开启开机自启（service.d + 熔断保护）"
     else
-      log "AUTOBOOT ON (standalone receiver + 4-layer fuse)"
-      echo "已开启开机自启（广播触发 + 熔断保护）"
+      disable_ksu_opd_autostart_only
+      if install_service_hook; then
+        log "AUTOBOOT ON (standalone service.d + 4-layer fuse)"
+        echo "已开启开机自启（独立 Root + 熔断保护）"
+      else
+        log "AUTOBOOT ON (standalone receiver + 4-layer fuse)"
+        echo "已开启开机自启（独立 Root 广播触发 + 熔断保护）"
+      fi
     fi
   else
-    remove_service_hook
+    if ! ksu_module_active; then
+      sync_standalone_service_hook
+    fi
     rm -f "$PENDING_FILE" "$BOOT_DEFERRED" 2>/dev/null || true
     log "AUTOBOOT OFF"
     echo "已关闭开机自启"
@@ -584,24 +704,24 @@ cmd_set_autoboot() {
 }
 
 cmd_boot_run() {
+  if ksu_module_active; then
+    exit 0
+  fi
   if ! mkdir "$BOOT_LOCK" 2>/dev/null; then
     exit 0
   fi
   trap 'rmdir "$BOOT_LOCK" 2>/dev/null || true' EXIT
 
-  # Layer 1: Safe Mode guard
   if [ "$(getprop persist.sys.safemode)" = "1" ] || [ "$(getprop ro.sys.safemode)" = "1" ]; then
     log "BOOT SKIP: Android safe mode active"
     exit 0
   fi
 
-  # Layer 2: Already fused off
   if [ -f "$TRIPPED_FILE" ]; then
     log "BOOT SKIP: anti-brick fuse already tripped"
     exit 0
   fi
 
-  # Layer 3: Transaction sentinel check BEFORE touching kernel
   if [ -f "$PENDING_FILE" ]; then
     PREV="$(head -n 1 "$PENDING_FILE" 2>/dev/null | tr -d '\r')"
     printf '%s 上次开机加载未通过稳定期 (%s)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$PREV" > "$TRIPPED_FILE"
@@ -609,7 +729,7 @@ cmd_boot_run() {
     load_cfg
     AUTO_START=0
     save_cfg
-    remove_service_hook
+    sync_standalone_service_hook
     sync
     log "FUSE TRIPPED: previous boot did not clear pending sentinel ($PREV); AUTO_START=0"
     exit 0
@@ -620,7 +740,6 @@ cmd_boot_run() {
     exit 0
   fi
 
-  # Layer 4: Wait for desktop boot + oplus_chg_v2 + soc:oplus,cpa readiness
   i=0
   while [ "$i" -lt 90 ]; do
     boot_done="$(getprop sys.boot_completed)"
@@ -661,7 +780,7 @@ cmd_boot_run() {
   if fast_charge_active; then
     printf 'state=waiting_unplug\nw=%s\nboost=%s\n' "$PPS_MAX_W" "$BOOST" > "$BOOT_DEFERRED" 2>/dev/null || true
     log "BOOT DEFERRED: fast charge active, spawning boot_watch"
-    /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
+    ONEPPS_FORCE_STANDALONE=1 /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
     exit 0
   fi
 
@@ -684,7 +803,7 @@ cmd_boot_run() {
     if fast_charge_active; then
       printf 'state=waiting_unplug\nw=%s\nboost=%s\n' "$PPS_MAX_W" "$BOOST" > "$BOOT_DEFERRED" 2>/dev/null || true
       log "BOOT DEFERRED (race): rc=${rc} while fast charging, spawning boot_watch"
-      /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
+      ONEPPS_FORCE_STANDALONE=1 /system/bin/sh "$0" boot_watch </dev/null >/dev/null 2>&1 &
     else
       log "BOOT ERR: insmod returned rc=${rc} (kernel untouched)"
     fi
@@ -706,6 +825,10 @@ cmd_boot_watch() {
 
   _i=0
   while [ "$_i" -lt 28800 ]; do
+    if [ "$(read_saved_channel_mode)" = "ksu" ] || ksu_module_active; then
+      rm -f "$BOOT_DEFERRED" 2>/dev/null || true
+      exit 0
+    fi
     if [ -f "$TRIPPED_FILE" ] || is_loaded; then
       rm -f "$BOOT_DEFERRED" 2>/dev/null || true
       exit 0
@@ -755,7 +878,7 @@ cmd_logs() {
   dmesg | grep -E "opd2407_pps_cpa:|OPLUS_CHG\[(CPA|PPS)\]" | tail -n 30
   if [ -f "$LOG" ]; then
     echo ""
-    echo "=== 运行记录 ==="
+    echo "=== 独立运行记录 ==="
     tail -n 20 "$LOG"
   fi
 }
@@ -785,10 +908,15 @@ cmd_diag_ext() {
   else
     printf 'disk_ko_sha256=missing\n'
   fi
-  printf 'apk_payload_stamp=%s\n' "$(read_node /data/adb/onepps/.apk_ver)"
+  printf 'apk_payload_stamp=%s\n' "$(read_node "$SHARED_ONEPPS_DIR/.apk_ver")"
+  printf 'channel_mode_file=%s\n' "$(read_saved_channel_mode)"
   printf 'ksu_mod_active=%s\n' "$(ksu_module_active && echo 1 || echo 0)"
   printf 'service_hook_exists=%s\n' "$([ -f "$SERVICE_HOOK" ] && echo 1 || echo 0)"
-  for _cf in "$KSU_MOD_DIR/module.prop" "$CFG" "$KO_META_FILE" "$TRIPPED_FILE" "$PENDING_FILE" "$BOOT_DEFERRED"; do
+  for _cf in "$KSU_MOD_DIR/module.prop" "$STANDALONE_STATE_DIR/config.sh" "$STANDALONE_STATE_DIR/ufcs.conf" \
+      "$STANDALONE_STATE_DIR/boot_tripped" "$STANDALONE_STATE_DIR/boot_pending" \
+      "/dev/.onepps_standalone_opd2407_boot_deferred" \
+      "$KSU_STATE_DIR/config.sh" "$KSU_STATE_DIR/ufcs.conf" "$KSU_STATE_DIR/boot_tripped" \
+      "$KO_META_FILE"; do
     if [ -f "$_cf" ] && [ -r "$_cf" ]; then
       printf -- '--- %s ---\n' "$_cf"
       tail -n 30 "$_cf" 2>/dev/null | tr -d '\r'

@@ -36,6 +36,7 @@ public final class TelemetryScopeView extends LinearLayout {
 
     private final ChargeArchiveStore store;
     private final float density;
+    private final MotionFx.SlidingSegmentTray tabTray;
     private final TextView[] tabBtns = new TextView[3];
     private final TextView statsText;
     private final TextView detailBtn;
@@ -71,8 +72,7 @@ public final class TelemetryScopeView extends LinearLayout {
         barLp.bottomMargin = dp(6);
         addView(bar, barLp);
 
-        LinearLayout tray = new LinearLayout(ctx);
-        tray.setOrientation(HORIZONTAL);
+        tabTray = new MotionFx.SlidingSegmentTray(ctx, 7f, false);
 
         String[] labels = {"电流", "功率", "电压"};
         for (int i = 0; i < 3; i++) {
@@ -83,13 +83,17 @@ public final class TelemetryScopeView extends LinearLayout {
             t.setTypeface(Typeface.DEFAULT_BOLD);
             t.setGravity(Gravity.CENTER);
             t.setPadding(dp(6f), 0, dp(6f), 0);
-            t.setOnClickListener(v -> setChannel(ch));
+            t.setOnClickListener(v -> {
+                MotionFx.hapticTick(v);
+                setChannel(ch);
+            });
+            MotionFx.attachPressFeedback(t, 0.94f);
             LayoutParams tLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(23));
             if (i > 0) tLp.leftMargin = dp(1);
-            tray.addView(t, tLp);
+            tabTray.addView(t, tLp);
             tabBtns[i] = t;
         }
-        bar.addView(tray, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bar.addView(tabTray, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         statsText = new TextView(ctx);
         statsText.setText("—");
@@ -113,7 +117,11 @@ public final class TelemetryScopeView extends LinearLayout {
         detailBtn.setGravity(Gravity.CENTER);
         detailBtn.setPadding(dp(4), dp(2), dp(1), dp(2));
         detailBtn.setSingleLine(true);
-        detailBtn.setOnClickListener(v -> triggerOpenDetail());
+        detailBtn.setOnClickListener(v -> {
+            MotionFx.hapticTick(v);
+            triggerOpenDetail();
+        });
+        MotionFx.attachPressFeedback(detailBtn, 0.93f);
         LayoutParams dlLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24));
         dlLp.leftMargin = dp(2);
         bar.addView(detailBtn, dlLp);
@@ -137,6 +145,11 @@ public final class TelemetryScopeView extends LinearLayout {
         channel = ch;
         scrubIdx = -1;
         renderAll();
+        if (MotionFx.animatorsEnabled()) {
+            canvasView.animate().cancel();
+            canvasView.setAlpha(0.35f);
+            canvasView.animate().alpha(1f).setDuration(190L).setInterpolator(MotionFx.EASE_OUT).start();
+        }
     }
 
     public void refreshFromStore() {
@@ -146,18 +159,12 @@ public final class TelemetryScopeView extends LinearLayout {
     }
 
     private void renderAll() {
+        tabTray.select(channel, Color.parseColor("#26FFFFFF"), true);
         for (int i = 0; i < 3; i++) {
             boolean active = (i == channel);
-            if (active) {
-                GradientDrawable bg = new GradientDrawable();
-                bg.setColor(Color.parseColor("#26FFFFFF"));
-                bg.setCornerRadius(dp(7));
-                tabBtns[i].setBackground(bg);
-                tabBtns[i].setTextColor(Color.WHITE);
-            } else {
-                tabBtns[i].setBackground(null);
-                tabBtns[i].setTextColor(Color.parseColor("#B8D3FF"));
-            }
+            tabBtns[i].setSelected(active);
+            tabBtns[i].setBackground(null);
+            MotionFx.animateTextColor(tabBtns[i], active ? Color.WHITE : Color.parseColor("#B8D3FF"), 180L);
         }
         canvasView.updateData(cachedSamples, channel, scrubIdx);
         updateStatsLabel();
@@ -708,6 +715,7 @@ public final class TelemetryScopeView extends LinearLayout {
             }
             if (best != owner.scrubIdx) {
                 owner.scrubIdx = best;
+                MotionFx.hapticTick(this);
                 owner.updateStatsLabel();
                 invalidate();
             }

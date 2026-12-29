@@ -252,7 +252,7 @@ public class ChargeMonitorService extends Service {
         f.addAction(Intent.ACTION_SCREEN_ON);
         f.addAction(Intent.ACTION_SCREEN_OFF);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(eventReceiver, f, Context.RECEIVER_EXPORTED);
+            registerReceiver(eventReceiver, f, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(eventReceiver, f);
         }
@@ -273,7 +273,7 @@ public class ChargeMonitorService extends Service {
             cancelAlarmStatic(this);
             releaseWakeLocks();
             notifyStateListeners(this);
-            stopForeground(true);
+            stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -502,38 +502,46 @@ public class ChargeMonitorService extends Service {
 
         long now = System.currentTimeMillis();
         store.recordSample(now, t.signedCurrentA, t.powerW, t.displayBattV, t.usbVSample,
-                t.tempC, t.soc, t.charging, t.protocolLabel, t.activeProfileTag, t.usbPSample, t.cellVSample);
+                t.tempC, t.soc, t.charging, t.protocolLabel, t.activeProfileTag, t.usbPSample, t.cellVSample,
+                t.pluggedOnline, t.statusFull);
         lastSampleWrittenMs = now;
 
+        boolean fullPlugged = t.statusFull && t.pluggedOnline;
         if (forceNotif || now - lastNotifUpdateMs >= (t.charging ? 2500L : 10_000L)) {
             lastNotifUpdateMs = now;
-            updateNotification(t.charging, t.powerW, t.signedCurrentA, t.displayBattV, t.c1, t.c2,
+            updateNotification(t.charging, fullPlugged, t.powerW, t.signedCurrentA, t.displayBattV, t.c1, t.c2,
                     t.usbVSample, t.usbPSample, t.tempC, t.soc, t.protocolLabel, t.negotiatedWattage);
         }
         return t.charging;
     }
 
-    private void updateNotification(boolean charging, double pW, double curA,
+    private void updateNotification(boolean charging, boolean fullPlugged, double pW, double curA,
                                     double battV, double c1, double c2,
                                     double usbV, double usbP,
                                     double tempC, int soc, String proto, int negotiatedW) {
         String protoDisplay = OplusProtocolHelper.shortenProtocol(proto);
         StringBuilder titleSb = new StringBuilder();
-        if (charging) {
-            titleSb.append(protoDisplay.isEmpty() ? "充电" : protoDisplay);
+        if (fullPlugged) {
+            titleSb.append("已充满");
+            if (soc >= 0) titleSb.append(" · ").append(soc).append('%');
+            if (!protoDisplay.isEmpty()) titleSb.append(" · ").append(protoDisplay);
         } else {
-            titleSb.append("放电");
-        }
-        if (!Double.isNaN(pW)) {
-            titleSb.append(charging ? " · " : " ").append(String.format(Locale.US, pW >= 10.0 ? "%.1fW" : "%.2fW", pW));
-        } else {
-            titleSb.append(" —");
-        }
-        if (!Double.isNaN(curA)) {
-            titleSb.append(" · ").append(String.format(Locale.US, "%+.2fA", curA));
-        }
-        if (soc >= 0) {
-            titleSb.append(" · ").append(soc).append('%');
+            if (charging) {
+                titleSb.append(protoDisplay.isEmpty() ? "充电" : protoDisplay);
+            } else {
+                titleSb.append("放电");
+            }
+            if (!Double.isNaN(pW)) {
+                titleSb.append(charging ? " · " : " ").append(String.format(Locale.US, pW >= 10.0 ? "%.1fW" : "%.2fW", pW));
+            } else {
+                titleSb.append(" —");
+            }
+            if (!Double.isNaN(curA)) {
+                titleSb.append(" · ").append(String.format(Locale.US, "%+.2fA", curA));
+            }
+            if (soc >= 0) {
+                titleSb.append(" · ").append(soc).append('%');
+            }
         }
         String title = titleSb.toString();
 
@@ -546,7 +554,10 @@ public class ChargeMonitorService extends Service {
             if (compact.length() > 0) compact.append(" · ");
             compact.append(String.format(Locale.US, "%.1f°C", tempC));
         }
-        if (charging && !Double.isNaN(usbV) && usbV > 3.5) {
+        if (fullPlugged) {
+            if (compact.length() > 0) compact.append(" · ");
+            compact.append("已充满待拔线");
+        } else if (charging && !Double.isNaN(usbV) && usbV > 3.5) {
             if (compact.length() > 0) compact.append(" · ");
             compact.append("USB ").append(String.format(Locale.US, "%.2fV", usbV));
         } else if (!Double.isNaN(c1) && !Double.isNaN(c2)) {
@@ -569,14 +580,15 @@ public class ChargeMonitorService extends Service {
         }
 
         StringBuilder line2 = new StringBuilder();
-        if (charging) {
+        if (charging || fullPlugged) {
             line2.append("协议 ").append(protoDisplay.isEmpty() ? "普通" : protoDisplay);
             if (negotiatedW > 0) {
                 line2.append(' ').append(negotiatedW).append('W');
             }
             if (!Double.isNaN(usbV) && usbV > 3.5) {
                 line2.append(" · USB ").append(String.format(Locale.US, "%.2fV", usbV));
-                if (!Double.isNaN(usbP) && usbP > 0.1) {
+                if (!Double.isNaN(usbP) && usbP > 0.1
+                        && (fullPlugged || Double.isNaN(pW) || usbP >= pW * 0.75)) {
                     line2.append(" / ").append(String.format(Locale.US, usbP >= 10.0 ? "%.1fW" : "%.2fW", usbP));
                 }
             }

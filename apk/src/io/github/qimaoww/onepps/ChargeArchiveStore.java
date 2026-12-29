@@ -32,6 +32,8 @@ public final class ChargeArchiveStore {
     private static final int MIN_VALID_CHARGE_SOC_GAIN = 2;
     private static final int UNPLUG_DEBOUNCE_SAMPLES = 3;
     private static final int OFFLINE_RECHARGE_JUMP_SOC = 15;
+    private static final long DEDUP_MERGE_MS = 1_500L;
+    private static final long GLITCH_WINDOW_MS = 30_000L;
 
     public static final class Sample {
         public final long ts;
@@ -215,7 +217,9 @@ public final class ChargeArchiveStore {
     private String liveChargeProtocol = "";
     private String liveChargeProfile = "";
     private int liveChargeMaxSoc = -1;
+    private String savedChargeMetaSig = "";
     private boolean lastSampleCharging = false;
+    private boolean fullPluggedStandby = false;
     private int unplugDebounceCount = 0;
 
     private ChargeArchiveStore(Context ctx) {
@@ -283,12 +287,20 @@ public final class ChargeArchiveStore {
 
     public void recordSample(long ts, double current, double power, double vbat, double usbV,
                              double temp, int soc, boolean charging, String protocol, String profile) {
-        recordSample(ts, current, power, vbat, usbV, temp, soc, charging, protocol, profile, Double.NaN, Double.NaN);
+        recordSample(ts, current, power, vbat, usbV, temp, soc, charging, protocol, profile,
+                Double.NaN, Double.NaN, charging, false);
     }
 
     public void recordSample(long ts, double current, double power, double vbat, double usbV,
                              double temp, int soc, boolean charging, String protocol, String profile,
                              double usbPower, double cellV) {
+        recordSample(ts, current, power, vbat, usbV, temp, soc, charging, protocol, profile,
+                usbPower, cellV, charging, false);
+    }
+
+    public void recordSample(long ts, double current, double power, double vbat, double usbV,
+                             double temp, int soc, boolean charging, String protocol, String profile,
+                             double usbPower, double cellV, boolean pluggedOnline, boolean statusFull) {
         if (Double.isNaN(current) && Double.isNaN(power) && Double.isNaN(vbat) && Double.isNaN(usbV)) {
             return;
         }
@@ -297,6 +309,7 @@ public final class ChargeArchiveStore {
         synchronized (this) {
             if (charging) {
                 lastSampleCharging = true;
+                fullPluggedStandby = false;
                 unplugDebounceCount = 0;
 
                 Sample lastChg = liveChargePoints.isEmpty() ? null : liveChargePoints.get(liveChargePoints.size() - 1);
@@ -304,6 +317,11 @@ public final class ChargeArchiveStore {
                 if (lastChg != null && (ts - lastChg.ts > COMPLETE_REOPEN_GAP_MS || ts < lastChg.ts)) {
                     finalizeLiveChargeLocked(true);
                     lastChg = null;
+                }
+
+                // Reject physically impossible single-sample glitch (e.g. stale cached broadcast jump)
+                if (isImpossibleGlitch(lastChg, next)) {
+                    return;
                 }
 
                 if (soc >= 0 && soc > liveChargeMaxSoc) {
@@ -315,19 +333,46 @@ public final class ChargeArchiveStore {
                 if (profile != null && !profile.isEmpty()) {
                     liveChargeProfile = profile;
                 }
-                if (lastChg != null && ts >= lastChg.ts && ts - lastChg.ts < 800L) {
+                if (lastChg != null && ts >= lastChg.ts && ts - lastChg.ts < DEDUP_MERGE_MS) {
                     liveChargePoints.set(liveChargePoints.size() - 1, next);
+                    saveLiveChargeLocked();
                 } else {
                     liveChargePoints.add(next);
                     if (liveChargePoints.size() > MAX_SESSION_POINTS) {
                         compressOldestHalfLocked(liveChargePoints);
+                        saveLiveChargeLocked();
+                    } else {
+                        appendLiveChargeLocked(next);
                     }
                 }
-                saveLiveChargeLocked();
                 changed = true;
+            } else if (statusFull && pluggedOnline) {
+                // Plugged in and battery reports Full (100% bypass standby):
+                // Finalize the completed charging session cleanly with 100% endSoC, and
+                // DO NOT pollute live_discharge.tsv until the charger is actually unplugged.
+                lastSampleCharging = true;
+                fullPluggedStandby = true;
+                unplugDebounceCount = 0;
+
+                if (!liveChargePoints.isEmpty()) {
+                    if (soc >= 99 && soc > liveChargeMaxSoc) {
+                        liveChargeMaxSoc = soc;
+                    }
+                    finalizeLiveChargeLocked(false);
+                    changed = true;
+                } else if (!liveDischargePoints.isEmpty() && soc >= CYCLE_COMPLETE_SOC) {
+                    int lastDisSoc = findLastValidSoc(liveDischargePoints);
+                    if (lastDisSoc >= 0 && soc >= lastDisSoc + OFFLINE_RECHARGE_JUMP_SOC) {
+                        autoArchiveLiveDischargeIfQualifiedLocked();
+                        resetLiveDischargeLocked();
+                        saveLiveDischargeLocked();
+                        changed = true;
+                    }
+                }
             } else {
                 // Discharging / unplugged
                 lastSampleCharging = false;
+                fullPluggedStandby = false;
 
                 // 1) If we just unplugged from a charging session, debounce briefly (absorbs PD/PPS re-handshake),
                 //    then discard brief accidental plug-ins or immediately archive valid charging sessions.
@@ -356,19 +401,39 @@ public final class ChargeArchiveStore {
 
                 // 3) Append to continuous 100-0% discharge cycle (NEVER wiped by 15-min idle gap or <90% top-up!)
                 Sample lastDis = liveDischargePoints.isEmpty() ? null : liveDischargePoints.get(liveDischargePoints.size() - 1);
-                if (lastDis != null && ts >= lastDis.ts && ts - lastDis.ts < 800L) {
+                if (isImpossibleGlitch(lastDis, next)) {
+                    return;
+                }
+                if (lastDis != null && ts >= lastDis.ts && ts - lastDis.ts < DEDUP_MERGE_MS) {
                     liveDischargePoints.set(liveDischargePoints.size() - 1, next);
+                    saveLiveDischargeLocked();
                 } else {
                     liveDischargePoints.add(next);
                     if (liveDischargePoints.size() > MAX_SESSION_POINTS) {
                         compressOldestHalfLocked(liveDischargePoints);
+                        saveLiveDischargeLocked();
+                    } else {
+                        appendLiveDischargeLocked(next);
                     }
                 }
-                saveLiveDischargeLocked();
                 changed = true;
             }
         }
         if (changed) notifyListeners();
+    }
+
+    private static boolean isImpossibleGlitch(Sample prev, Sample next) {
+        if (prev == null || next == null) return false;
+        long dt = next.ts - prev.ts;
+        if (dt < 0 || dt > GLITCH_WINDOW_MS) return false;
+        boolean hugeSocJump = prev.soc >= 0 && next.soc >= 0 && Math.abs(next.soc - prev.soc) >= 15;
+        boolean hugeTempJump = !Double.isNaN(prev.temp) && !Double.isNaN(next.temp)
+                && Math.abs(next.temp - prev.temp) >= 3.0;
+        return hugeSocJump && hugeTempJump;
+    }
+
+    public synchronized boolean isFullPluggedStandby() {
+        return fullPluggedStandby;
     }
 
     public synchronized boolean isLastSampleCharging() {
@@ -692,8 +757,20 @@ public final class ChargeArchiveStore {
     }
 
     public static SessionMeta buildMeta(List<Sample> pts, String protocol, String profile, boolean chargingSession) {
+        // Trim trailing pure-cutoff 0W samples (e.g. after 100% full termination right before Full status)
+        int endExclusive = pts.size();
+        if (chargingSession && endExclusive > 2) {
+            while (endExclusive > 2) {
+                Sample tail = pts.get(endExclusive - 1);
+                boolean isZeroCutoff = tail.soc >= 99
+                        && (Double.isNaN(tail.power) || tail.power < 0.05)
+                        && (Double.isNaN(tail.current) || Math.abs(tail.current) < 0.02);
+                if (!isZeroCutoff) break;
+                endExclusive--;
+            }
+        }
         long startTs = pts.get(0).ts;
-        long endTs = pts.get(pts.size() - 1).ts;
+        long endTs = pts.get(endExclusive - 1).ts;
         int startSoc = -1;
         int endSoc = -1;
         double peakPower = Double.NaN, sumPower = 0; int cntPower = 0;
@@ -705,10 +782,14 @@ public final class ChargeArchiveStore {
         double latestCellV = Double.NaN;
         double whAdded = 0.0;
         long activeDurationMs = 0L;
+        double wPowerArea = 0.0; long wPowerMs = 0L;
+        double wCurArea = 0.0; long wCurMs = 0L;
+        double wTempArea = 0.0; long wTempMs = 0L;
         long maxIntegrateGapMs = chargingSession ? 60_000L : 120_000L;
 
         Sample prev = null;
-        for (Sample s : pts) {
+        for (int i = 0; i < endExclusive; i++) {
+            Sample s = pts.get(i);
             if (s.soc >= 0) {
                 if (startSoc < 0) startSoc = s.soc;
                 endSoc = s.soc;
@@ -738,9 +819,14 @@ public final class ChargeArchiveStore {
             if (!Double.isNaN(s.usbV) && s.usbV > 3.5 && (Double.isNaN(maxUsbV) || s.usbV > maxUsbV)) {
                 maxUsbV = s.usbV;
             }
-            if (!Double.isNaN(s.usbPower) && s.usbPower > 0.1
-                    && (Double.isNaN(peakUsbPower) || s.usbPower > peakUsbPower)) {
-                peakUsbPower = s.usbPower;
+            // Only record peakUsbPower when physically plausible (skip 5V buck-idle trickle when CP bypasses usb/current_now)
+            if (!Double.isNaN(s.usbPower) && s.usbPower > 0.1) {
+                boolean plausible = !chargingSession
+                        || Double.isNaN(s.power)
+                        || (s.power >= 2.0 && s.usbPower >= s.power * 0.75);
+                if (plausible && (Double.isNaN(peakUsbPower) || s.usbPower > peakUsbPower)) {
+                    peakUsbPower = s.usbPower;
+                }
             }
             if (!Double.isNaN(s.cellV) && s.cellV > 2.0) {
                 latestCellV = s.cellV;
@@ -753,24 +839,44 @@ public final class ChargeArchiveStore {
                     activeDurationMs += dtMs;
                     if (!Double.isNaN(prev.power) && !Double.isNaN(s.power)) {
                         if (!chargingSession || prev.charging || s.charging) {
-                            whAdded += ((prev.power + s.power) * 0.5) * (dtMs / 3_600_000.0);
+                            double midP = (prev.power + s.power) * 0.5;
+                            whAdded += midP * (dtMs / 3_600_000.0);
+                            wPowerArea += midP * dtMs;
+                            wPowerMs += dtMs;
                         }
+                    }
+                    if (!Double.isNaN(prev.current) && !Double.isNaN(s.current)) {
+                        wCurArea += ((prev.current + s.current) * 0.5) * dtMs;
+                        wCurMs += dtMs;
+                    }
+                    if (!Double.isNaN(prev.temp) && !Double.isNaN(s.temp)) {
+                        wTempArea += ((prev.temp + s.temp) * 0.5) * dtMs;
+                        wTempMs += dtMs;
                     }
                 }
             }
             prev = s;
         }
+        // If full session reached 100% in trimmed tail, preserve endSoc=100
+        for (int i = endExclusive; i < pts.size(); i++) {
+            if (pts.get(i).soc > endSoc) endSoc = pts.get(i).soc;
+        }
+        // Discard bogus peakUsbPower if overall session peakPower was much higher (5V-only residual)
+        if (chargingSession && !Double.isNaN(peakUsbPower) && !Double.isNaN(peakPower)
+                && peakPower >= 8.0 && peakUsbPower < peakPower * 0.70) {
+            peakUsbPower = Double.NaN;
+        }
         double peakCur = (chargingSession && !Double.isNaN(peakCurPos)) ? peakCurPos : peakCurSigned;
-        double avgPower = cntPower > 0 ? sumPower / cntPower : Double.NaN;
-        double avgCur = cntCur > 0 ? sumCur / cntCur : Double.NaN;
-        double avgTemp = cntTemp > 0 ? sumTemp / cntTemp : Double.NaN;
+        double avgPower = wPowerMs > 0 ? (wPowerArea / wPowerMs) : (cntPower > 0 ? sumPower / cntPower : Double.NaN);
+        double avgCur = wCurMs > 0 ? (wCurArea / wCurMs) : (cntCur > 0 ? sumCur / cntCur : Double.NaN);
+        double avgTemp = wTempMs > 0 ? (wTempArea / wTempMs) : (cntTemp > 0 ? sumTemp / cntTemp : Double.NaN);
         return new SessionMeta(
                 endTs > 0 ? endTs : System.currentTimeMillis(),
                 startTs, endTs, startSoc, endSoc,
                 peakPower, avgPower, peakCur, avgCur,
                 peakTemp, avgTemp, startTemp,
                 maxUsbV, peakUsbPower, whAdded, latestCellV,
-                activeDurationMs, pts.size(), protocol, profile, chargingSession
+                activeDurationMs, endExclusive, protocol, profile, chargingSession
         );
     }
 
@@ -915,24 +1021,36 @@ public final class ChargeArchiveStore {
         } catch (Exception ignored) {}
     }
 
-    private void saveLiveChargeLocked() {
-        writeSamplesFile(liveChargeFile, liveChargePoints);
+    private void saveLiveChargeMetaIfDirtyLocked() {
+        String sig = liveChargeProtocol + "|" + liveChargeProfile + "|" + liveChargeMaxSoc;
+        if (sig.equals(savedChargeMetaSig)) return;
+        savedChargeMetaSig = sig;
         try {
             JSONObject o = new JSONObject();
             o.put("protocol", liveChargeProtocol);
             o.put("profile", liveChargeProfile);
             o.put("maxChgSoc", liveChargeMaxSoc);
-            writeTextAtomic(liveChargeMetaFile, o.toString());
+            writeTextFast(liveChargeMetaFile, o.toString());
         } catch (Exception ignored) {}
     }
 
+    private void appendLiveChargeLocked(Sample s) {
+        appendSampleLine(liveChargeFile, s);
+        saveLiveChargeMetaIfDirtyLocked();
+    }
+
+    private void appendLiveDischargeLocked(Sample s) {
+        appendSampleLine(liveDischargeFile, s);
+    }
+
+    private void saveLiveChargeLocked() {
+        writeSamplesFile(liveChargeFile, liveChargePoints, false);
+        savedChargeMetaSig = "";
+        saveLiveChargeMetaIfDirtyLocked();
+    }
+
     private void saveLiveDischargeLocked() {
-        writeSamplesFile(liveDischargeFile, liveDischargePoints);
-        try {
-            JSONObject o = new JSONObject();
-            o.put("count", liveDischargePoints.size());
-            writeTextAtomic(liveDischargeMetaFile, o.toString());
-        } catch (Exception ignored) {}
+        writeSamplesFile(liveDischargeFile, liveDischargePoints, false);
     }
 
     private static List<Sample> readSamplesFile(File f) {
@@ -960,21 +1078,52 @@ public final class ChargeArchiveStore {
         return out;
     }
 
+    private static void formatSampleLine(StringBuilder sb, Sample s) {
+        sb.append(s.ts).append('\t')
+                .append(fmtOpt(s.current)).append('\t')
+                .append(fmtOpt(s.power)).append('\t')
+                .append(fmtOpt(s.vbat)).append('\t')
+                .append(fmtOpt(s.usbV)).append('\t')
+                .append(fmtOpt(s.temp)).append('\t')
+                .append(s.soc >= 0 ? s.soc : "").append('\t')
+                .append(s.charging ? '1' : '0').append('\t')
+                .append(fmtOpt(s.usbPower)).append('\t')
+                .append(fmtOpt(s.cellV)).append('\n');
+    }
+
+    private static void appendSampleLine(File f, Sample s) {
+        StringBuilder sb = new StringBuilder(64);
+        formatSampleLine(sb, s);
+        try (FileOutputStream fos = new FileOutputStream(f, true)) {
+            fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
+
     private static void writeSamplesFile(File f, List<Sample> pts) {
+        writeSamplesFile(f, pts, true);
+    }
+
+    private static void writeSamplesFile(File f, List<Sample> pts, boolean fsync) {
         StringBuilder sb = new StringBuilder(pts.size() * 48);
         for (Sample s : pts) {
-            sb.append(s.ts).append('\t')
-                    .append(fmtOpt(s.current)).append('\t')
-                    .append(fmtOpt(s.power)).append('\t')
-                    .append(fmtOpt(s.vbat)).append('\t')
-                    .append(fmtOpt(s.usbV)).append('\t')
-                    .append(fmtOpt(s.temp)).append('\t')
-                    .append(s.soc >= 0 ? s.soc : "").append('\t')
-                    .append(s.charging ? '1' : '0').append('\t')
-                    .append(fmtOpt(s.usbPower)).append('\t')
-                    .append(fmtOpt(s.cellV)).append('\n');
+            formatSampleLine(sb, s);
         }
-        writeTextAtomic(f, sb.toString());
+        if (fsync) {
+            writeTextAtomic(f, sb.toString());
+        } else {
+            writeTextFast(f, sb.toString());
+        }
+    }
+
+    private static void writeTextFast(File f, String content) {
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(content.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+            return;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        tmp.renameTo(f);
     }
 
     private static String readText(File f) throws Exception {

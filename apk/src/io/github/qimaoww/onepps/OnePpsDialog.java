@@ -1,11 +1,14 @@
 package io.github.qimaoww.onepps;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.app.Activity;
 import android.app.Dialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -16,7 +19,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -176,7 +181,7 @@ public final class OnePpsDialog {
     public Dialog show() {
         if (act == null || act.isFinishing() || act.isDestroyed()) return null;
 
-        final Dialog dialog = new Dialog(act);
+        final AnimatedDialog dialog = new AnimatedDialog(act);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCancelable(cancelable);
         dialog.setCanceledOnTouchOutside(cancelable);
@@ -188,9 +193,9 @@ public final class OnePpsDialog {
         GradientDrawable cardBg = new GradientDrawable();
         cardBg.setColor(pal.card);
         cardBg.setCornerRadius(dp(24));
-        cardBg.setStroke(Math.max(1, dp(1)), pal.dark ? pal.line : Color.parseColor("#140F172A"));
+        cardBg.setStroke(Math.max(1, dp(1)), pal.dark ? pal.line : Color.parseColor("#180F172A"));
         card.setBackground(cardBg);
-        card.setElevation(dp(16));
+        card.setElevation(dp(12));
 
         // 1. Optional top pill badge
         if (badgeText != null && !badgeText.isEmpty()) {
@@ -419,25 +424,104 @@ public final class OnePpsDialog {
                 dialog.dismiss();
                 if (tertiaryAction != null) tertiaryAction.run();
             });
+            MotionFx.attachPressFeedback(tvTer, 0.96f);
             LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             tLp.topMargin = dp(4);
             card.addView(tvTer, tLp);
         }
 
-        dialog.setContentView(card);
+        // Full-screen 2-layer container: Layer 0 = edge-to-edge scrim, Layer 1 = centered card.
+        // Both animate on the exact same RenderThread frame (zero WMS dimAmount IPC lag, zero shadow clipping).
+        FrameLayout root = new FrameLayout(act);
+        root.setClipChildren(false);
+        root.setClipToPadding(false);
+
+        View scrimView = new View(act);
+        int scrimAlpha = Math.round(255f * (pal.dark ? 0.62f : 0.44f));
+        scrimView.setBackgroundColor(Color.argb(scrimAlpha, 0, 0, 0));
+        root.addView(scrimView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout cardStage = new FrameLayout(act);
+        cardStage.setClipChildren(false);
+        cardStage.setClipToPadding(false);
+        final int basePadH = dp(16);
+        final int basePadV = dp(24);
+        cardStage.setPadding(basePadH, basePadV, basePadH, basePadV);
+
+        int screenW = act.getResources().getDisplayMetrics().widthPixels;
+        int cardW = Math.min(screenW - dp(32), dp(372));
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.gravity = Gravity.CENTER;
+        card.setClickable(true);
+        cardStage.addView(card, cardLp);
+
+        if (cancelable) {
+            View.OnClickListener outsideCancel = v -> dialog.cancel();
+            scrimView.setOnClickListener(outsideCancel);
+            cardStage.setOnClickListener(outsideCancel);
+        }
+
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l, t, r, b;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Insets ins = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout());
+                l = ins.left;
+                t = ins.top;
+                r = ins.right;
+                b = ins.bottom;
+            } else {
+                @SuppressWarnings("deprecation")
+                int dl = insets.getSystemWindowInsetLeft();
+                @SuppressWarnings("deprecation")
+                int dt = insets.getSystemWindowInsetTop();
+                @SuppressWarnings("deprecation")
+                int dr = insets.getSystemWindowInsetRight();
+                @SuppressWarnings("deprecation")
+                int db = insets.getSystemWindowInsetBottom();
+                l = dl;
+                t = dt;
+                r = dr;
+                b = db;
+            }
+            cardStage.setPadding(basePadH + l, basePadV + t, basePadH + r, basePadV + b);
+            return insets;
+        });
+
+        root.addView(cardStage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        dialog.attachAnimatedViews(scrimView, card);
+        dialog.setContentView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         Window w = dialog.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            int screenW = act.getResources().getDisplayMetrics().widthPixels;
-            int targetW = Math.min(screenW - dp(32), dp(372));
+            w.setWindowAnimations(0);
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                w.setDecorFitsSystemWindows(false);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                w.setNavigationBarContrastEnforced(false);
+            }
             WindowManager.LayoutParams lp = w.getAttributes();
-            lp.width = targetW;
-            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            lp.height = WindowManager.LayoutParams.MATCH_PARENT;
             lp.gravity = Gravity.CENTER;
-            lp.dimAmount = pal.dark ? 0.64f : 0.44f;
+            lp.dimAmount = 0f;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                lp.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
             w.setAttributes(lp);
-            w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
         dialog.show();
         return dialog;
@@ -505,6 +589,7 @@ public final class OnePpsDialog {
         btn.setSingleLine(true);
         btn.setEllipsize(TextUtils.TruncateAt.END);
         btn.setBackground(roundedBox(bgColor, 14));
+        MotionFx.attachPressFeedback(btn, 0.96f);
         return btn;
     }
 
@@ -518,6 +603,135 @@ public final class OnePpsDialog {
     private int dp(float v) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, v, act.getResources().getDisplayMetrics()));
+    }
+
+    private static final class AnimatedDialog extends Dialog {
+        private final Activity hostAct;
+        private View scrimView;
+        private View cardView;
+        private boolean dismissing = false;
+
+        AnimatedDialog(Activity act) {
+            super(act, android.R.style.Theme_Translucent_NoTitleBar);
+            this.hostAct = act;
+        }
+
+        void attachAnimatedViews(View scrim, View card) {
+            this.scrimView = scrim;
+            this.cardView = card;
+        }
+
+        @Override
+        public void show() {
+            if (hostAct == null || hostAct.isFinishing() || hostAct.isDestroyed()) return;
+            dismissing = false;
+            if (!MotionFx.animatorsEnabled()) {
+                if (scrimView != null) scrimView.setAlpha(1f);
+                if (cardView != null) {
+                    cardView.setAlpha(1f);
+                    cardView.setScaleX(1f);
+                    cardView.setScaleY(1f);
+                    cardView.setTranslationY(0f);
+                }
+                super.show();
+                return;
+            }
+            if (scrimView != null) {
+                scrimView.setAlpha(0f);
+            }
+            if (cardView != null) {
+                cardView.setAlpha(0f);
+                cardView.setScaleX(0.92f);
+                cardView.setScaleY(0.92f);
+                cardView.setTranslationY(MotionFx.dp(hostAct, 12f));
+            }
+            super.show();
+            if (scrimView != null) {
+                scrimView.animate().cancel();
+                scrimView.animate()
+                        .alpha(1f)
+                        .setDuration(200L)
+                        .setInterpolator(MotionFx.EASE_OUT)
+                        .start();
+            }
+            if (cardView != null) {
+                cardView.animate().cancel();
+                cardView.animate()
+                        .alpha(1f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .translationY(0f)
+                        .setDuration(240L)
+                        .setInterpolator(MotionFx.SPRING_POP)
+                        .start();
+            }
+        }
+
+        @Override
+        public void dismiss() {
+            if (!isShowing()) return;
+            if (hostAct == null || hostAct.isFinishing() || hostAct.isDestroyed()
+                    || cardView == null || !MotionFx.animatorsEnabled()) {
+                super.dismiss();
+                return;
+            }
+            if (dismissing) return;
+            dismissing = true;
+
+            if (scrimView != null) {
+                scrimView.animate().cancel();
+                scrimView.animate()
+                        .alpha(0f)
+                        .setDuration(155L)
+                        .setInterpolator(MotionFx.EASE_EXIT)
+                        .start();
+            }
+            cardView.animate().cancel();
+            cardView.animate()
+                    .alpha(0f)
+                    .scaleX(0.94f)
+                    .scaleY(0.94f)
+                    .translationY(MotionFx.dp(hostAct, 10f))
+                    .setDuration(155L)
+                    .setInterpolator(MotionFx.EASE_EXIT)
+                    .setListener(new DismissEndListener(this))
+                    .start();
+        }
+
+        void completeDismiss() {
+            if (cardView != null) {
+                cardView.animate().setListener(null);
+            }
+            if (isShowing() && !hostAct.isDestroyed()) {
+                try {
+                    super.dismiss();
+                } catch (Exception ignored) {}
+            }
+        }
+
+        void clearDismissListener() {
+            if (cardView != null) {
+                cardView.animate().setListener(null);
+            }
+        }
+    }
+
+    private static final class DismissEndListener extends AnimatorListenerAdapter {
+        private final AnimatedDialog dialog;
+
+        DismissEndListener(AnimatedDialog dialog) {
+            this.dialog = dialog;
+        }
+
+        @Override
+        public void onAnimationEnd(Animator animation) {
+            dialog.completeDismiss();
+        }
+
+        @Override
+        public void onAnimationCancel(Animator animation) {
+            dialog.clearDismissListener();
+        }
     }
 
     private static final class MaxHeightScrollView extends ScrollView {
