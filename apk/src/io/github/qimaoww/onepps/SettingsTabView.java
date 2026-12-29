@@ -65,6 +65,8 @@ public final class SettingsTabView extends FrameLayout {
         public String latestUpdateTag = "";
     }
 
+    private static final boolean SHOW_QQ_GROUP = false;
+
     private final Context ctx;
     private final ThemePalette pal;
     private final Host host;
@@ -333,16 +335,18 @@ public final class SettingsTabView extends FrameLayout {
             if (host != null) host.onCheckUpdate();
         });
 
-        card.addView(buildHairline());
-        rowQqGroup = addSettingRow(card, "QQ 交流群", true, () -> {
-            if (host != null) host.onOpenQqGroup();
-        });
-        rowQqGroup.value.setText("462913534");
-        rowQqGroup.value.setTextColor(pal.muted);
-        rowQqGroup.row.setOnLongClickListener(v -> {
-            if (host != null) host.onCopyQqGroup();
-            return true;
-        });
+        if (SHOW_QQ_GROUP) {
+            card.addView(buildHairline());
+            rowQqGroup = addSettingRow(card, "QQ 交流群", true, () -> {
+                if (host != null) host.onOpenQqGroup();
+            });
+            rowQqGroup.value.setText("462913534");
+            rowQqGroup.value.setTextColor(pal.muted);
+            rowQqGroup.row.setOnLongClickListener(v -> {
+                if (host != null) host.onCopyQqGroup();
+                return true;
+            });
+        }
 
         card.addView(buildHairline());
         rowRepo = addSettingRow(card, "开源项目", true, () -> {
