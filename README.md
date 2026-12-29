@@ -74,4 +74,5 @@ bash apk/build_apk.sh --build-type release
 
 ## 许可协议
 
-本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`LicenseRef-MITNC-1.0`）发布。详情见 [LICENSE](LICENSE)。
+- 本项目用户态代码与资源（Android 原生 APK 源码、UI、Shell 控制脚本、偏移表、构建脚本与文档）采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`LicenseRef-MITNC-1.0`）发布。
+- `payload/devices/` 中内置的 Linux 内核模块二进制（`*.ko`）因对接 Linux 内核 `EXPORT_SYMBOL_GPL` 接口，单独适用 **[GPL-2.0-only](LICENSES/GPL-2.0-only.txt)**（与模块 `.modinfo` 中 `license=GPL` 声明一致）；对应内核模块源码见 [PJX110-PPS-KSU](https://github.com/qimaoww/PJX110-PPS-KSU) 与 [OPD2407-PPS](https://github.com/qimaoww/OPD2407-PPS)。
