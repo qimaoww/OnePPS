@@ -64,7 +64,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private Toast activeToast;
     private ChargeArchiveStore scopeStore;
     private int scopeChannel = TelemetryScopeView.CH_CURRENT;
-    private String appVersionName = "1.2.9";
+    private String appVersionName = "1.3.0";
 
     // Modular controllers & sections
     private HomeBackendController backend;

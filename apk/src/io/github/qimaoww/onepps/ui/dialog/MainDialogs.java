@@ -477,11 +477,16 @@ public final class MainDialogs {
     public static void showDtboFullDialog(Activity ctx, ThemePalette pal, DtboState st, DtboActionCallback onAction) {
         if (st == null) return;
         if (st.canSelectStatic) {
+            boolean needDl = !st.staticComplete && st.staticDownload;
             OnePpsDialog.of(ctx, pal)
-                    .title("使用全分区模式")
-                    .message("校验当前槽原厂/33W/55W 内置镜像，不写入分区。")
+                    .title(needDl ? "下载并使用全分区模式" : "使用全分区模式")
+                    .message(needDl
+                            ? "将从 GitHub 下载当前固件完整镜像集（约 1 MB）并校验 SHA256 与 AVB，不写入分区。"
+                            : "校验当前槽原厂/33W/55W 完整镜像，不写入分区。")
                     .negative("取消", null)
-                    .positive("确认", () -> onAction.run("dtbo_mode", "select_static", "正在校验内置镜像…", "已切换全分区模式"))
+                    .positive(needDl ? "下载并启用" : "确认", () -> onAction.run("dtbo_mode", "select_static",
+                            needDl ? "正在从 GitHub 下载并校验镜像…" : "正在校验完整镜像…",
+                            needDl ? "镜像下载校验完成，已切换全分区模式" : "已切换全分区模式"))
                     .show();
         } else if (st.canPromote) {
             OnePpsDialog.of(ctx, pal)
@@ -527,6 +532,9 @@ public final class MainDialogs {
                 .title(stock ? "恢复原厂 DTBO" : ("写入 " + pLabel + " DTBO"))
                 .bullet("仅写活动槽位，保留 AVB 校验与原厂救援快照", OnePpsDialog.TONE_ACCENT)
                 .bullet("写入完成后需重启生效", OnePpsDialog.TONE_GREEN);
+        if (stock && !st.staticStock && st.staticDownload) {
+            dlg.bullet("本地原厂镜像缺失，将自动从 GitHub 下载并校验后恢复", OnePpsDialog.TONE_AMBER);
+        }
         if ("pps55".equals(target)) {
             dlg.bullet("55W 需支持 5A PPS 的充电器与线材", OnePpsDialog.TONE_AMBER);
         }
