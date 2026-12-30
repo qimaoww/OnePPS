@@ -1,4 +1,4 @@
-package io.github.qimaoww.onepps;
+package io.github.qimaoww.onepps.core;
 
 import org.json.JSONObject;
 

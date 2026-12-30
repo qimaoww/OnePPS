@@ -1,4 +1,8 @@
-package io.github.qimaoww.onepps;
+package io.github.qimaoww.onepps.core;
+
+import io.github.qimaoww.onepps.ChargeMonitorService;
+import io.github.qimaoww.onepps.DiagFileProvider;
+import io.github.qimaoww.onepps.ui.dialog.OnePpsDialog;
 
 import android.content.ClipData;
 import android.content.ContentResolver;

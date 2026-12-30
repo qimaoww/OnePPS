@@ -1,4 +1,4 @@
-package io.github.qimaoww.onepps;
+package io.github.qimaoww.onepps.core;
 
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public final class RootShell {
     public static final String WORK_DIR = "/data/adb/onepps";
-    public static final String PAYLOAD_STAMP = "129_r9_hardened";
+    public static final String PAYLOAD_STAMP = "129_r10_modular";
     public static final String DAEMON_SOCKET = "onepps_ctl";
     public static final int ERR_ROOT_DENIED = -13;
     public static final int ERR_CHANNEL_UNAVAILABLE = -14;
@@ -497,6 +497,10 @@ public final class RootShell {
                     "rm -f /dev/.onepps_static_cache_v* /dev/.onepps_pjx110_env_cache_v* /dev/.onepps_opd2407_ko_cache_v* 2>/dev/null; " +
                     "chmod 755 '" + WORK_DIR + "' '" + WORK_DIR + "/onepps_ctl.sh' && " +
                     "chmod 644 '" + WORK_DIR + "/.apk_ver' && " +
+                    "if [ -d '" + WORK_DIR + "/lib' ]; then " +
+                    "  find '" + WORK_DIR + "/lib' -type d -exec chmod 755 {} + && " +
+                    "  find '" + WORK_DIR + "/lib' -type f -exec chmod 644 {} +; " +
+                    "fi && " +
                     "if [ -d '" + WORK_DIR + "/devices' ]; then " +
                     "  find '" + WORK_DIR + "/devices' -type d -exec chmod 755 {} + && " +
                     "  find '" + WORK_DIR + "/devices' -type f -name '*.sh' -exec chmod 755 {} + && " +

@@ -1,4 +1,7 @@
-package io.github.qimaoww.onepps;
+package io.github.qimaoww.onepps.ui.widget;
+
+import io.github.qimaoww.onepps.data.ChargeArchiveStore;
+import io.github.qimaoww.onepps.ui.theme.MotionFx;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
@@ -213,7 +216,7 @@ public final class TelemetryScopeView extends LinearLayout {
         return Math.round(v * density);
     }
 
-    static String fmtVal(double v, int ch, boolean signed, int fixedDigits) {
+    public static String fmtVal(double v, int ch, boolean signed, int fixedDigits) {
         if (Double.isNaN(v) || Double.isInfinite(v)) return "—";
         if (ch == CH_CURRENT) {
             int d = fixedDigits >= 0 ? fixedDigits : 2;
@@ -228,7 +231,7 @@ public final class TelemetryScopeView extends LinearLayout {
         return String.format(Locale.US, "%." + d + "fV", v);
     }
 
-    static String formatTime(long ts, boolean withSeconds) {
+    public static String formatTime(long ts, boolean withSeconds) {
         SimpleDateFormat sdf = new SimpleDateFormat(withSeconds ? "HH:mm:ss" : "HH:mm", Locale.US);
         return sdf.format(new Date(ts));
     }

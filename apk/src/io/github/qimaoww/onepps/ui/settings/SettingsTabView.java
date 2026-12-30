@@ -1,4 +1,9 @@
-package io.github.qimaoww.onepps;
+package io.github.qimaoww.onepps.ui.settings;
+
+import io.github.qimaoww.onepps.core.UpdateChecker;
+import io.github.qimaoww.onepps.data.ChargeArchiveStore;
+import io.github.qimaoww.onepps.ui.theme.MotionFx;
+import io.github.qimaoww.onepps.ui.theme.ThemePalette;
 
 import android.animation.ValueAnimator;
 import android.content.Context;

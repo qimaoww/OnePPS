@@ -1,4 +1,8 @@
-package io.github.qimaoww.onepps;
+package io.github.qimaoww.onepps.ui.dialog;
+
+import io.github.qimaoww.onepps.R;
+import io.github.qimaoww.onepps.ui.theme.MotionFx;
+import io.github.qimaoww.onepps.ui.theme.ThemePalette;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;

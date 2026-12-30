@@ -1,4 +1,4 @@
-package io.github.qimaoww.onepps;
+package io.github.qimaoww.onepps.data;
 
 import android.content.Context;
 import android.content.SharedPreferences;
