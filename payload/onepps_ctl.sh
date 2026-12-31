@@ -71,6 +71,9 @@ handle_opd2407() {
         printf 'active_boost=%s\npps_first=0\nmatched_firmware=%s\nhardware_tested=1\n' "$_boost_live" "${_kver%%-*}"
       fi
       ufcs_snapshot_emit opd2407
+      # shellcheck disable=SC1091
+      . "$ONEPPS_DIR/lib/batt_unlock.sh"
+      batt_unlock_emit_status
       ;;
     apply)        /system/bin/sh "$_ctl" apply "$_arg1" ;;
     disable)      /system/bin/sh "$_ctl" disable ;;
@@ -141,6 +144,9 @@ handle_pjx110() {
       set -- status
       # shellcheck disable=SC1090
       . "$_pctl"
+      # shellcheck disable=SC1091
+      . "$ONEPPS_DIR/lib/batt_unlock.sh"
+      batt_unlock_emit_status
       ;;
     apply)         /system/bin/sh "$_pctl" apply "$_arg1" ;;
     disable)       /system/bin/sh "$_pctl" disable ;;
@@ -208,6 +214,9 @@ handle_generic() {
       kv fuse_tripped 0
       kv incompat_reason "当前机型（${_model:-未知}）暂未内置动态 PPS 内核模块，已自动启用通用充电遥测与 UFCS 控制模式"
       ufcs_snapshot_emit generic
+      # shellcheck disable=SC1091
+      . "$ONEPPS_DIR/lib/batt_unlock.sh"
+      batt_unlock_emit_status
       ;;
     set_ufcs)
       # shellcheck disable=SC1091
@@ -277,6 +286,21 @@ if [ "$ACTION" = "sync_channel" ]; then
   cmd_sync_channel "$ARG1"
   exit $?
 fi
+
+case "$ACTION" in
+  batt_unlock_status|batt_unlock_preset|batt_unlock_param|batt_unlock_batch|batt_unlock_boot)
+    # shellcheck disable=SC1091
+    . "$ONEPPS_DIR/lib/batt_unlock.sh"
+    case "$ACTION" in
+      batt_unlock_status) batt_unlock_emit_status ;;
+      batt_unlock_preset) cmd_batt_unlock_preset "$ARG1" ;;
+      batt_unlock_param)  cmd_batt_unlock_param "$ARG1" "$ARG2" ;;
+      batt_unlock_batch)  cmd_batt_unlock_batch "$ARG1" ;;
+      batt_unlock_boot)   cmd_batt_unlock_boot ;;
+    esac
+    exit $?
+    ;;
+esac
 
 if [ "$ACTION" = "boot_run" ]; then
   if [ -z "${ONEPPS_FORCE_STANDALONE:-}" ] && [ -z "${ONEPPS_FORCE_KSU:-}" ]; then

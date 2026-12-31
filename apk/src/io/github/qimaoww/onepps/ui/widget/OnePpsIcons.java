@@ -23,6 +23,7 @@ public final class OnePpsIcons {
         public static final int FLAME = 1;
         public static final int PLUG = 2;
         public static final int STATS = 3;
+        public static final int BATT_UNLOCK = 4;
 
         private final int kind;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -118,6 +119,12 @@ public final class OnePpsIcons {
                 path.close();
                 canvas.drawPath(path, paint);
                 canvas.drawLine(12f * s, 17f * s, 12f * s, 21f * s, paint);
+            } else if (kind == BATT_UNLOCK) {
+                RectF r = new RectF(2.5f * s, 6.2f * s, 18.2f * s, 17.8f * s);
+                canvas.drawRoundRect(r, 2.8f * s, 2.8f * s, paint);
+                canvas.drawLine(20.6f * s, 9.6f * s, 20.6f * s, 14.4f * s, paint);
+                canvas.drawLine(6.8f * s, 12.0f * s, 13.8f * s, 12.0f * s, paint);
+                canvas.drawLine(10.3f * s, 8.8f * s, 10.3f * s, 15.2f * s, paint);
             } else {
                 canvas.drawLine(5f * s, 20f * s, 5f * s, 14f * s, paint);
                 canvas.drawLine(12f * s, 20f * s, 12f * s, 4f * s, paint);

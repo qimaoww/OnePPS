@@ -83,6 +83,18 @@ disable_ufcs_conf_boot() {
   return 0
 }
 
+disable_batt_unlock_conf_boot() {
+  _cfg="$1"
+  [ -f "$_cfg" ] && [ ! -L "$_cfg" ] || return 1
+  _b="$(sed -n 's/^boot_apply=//p' "$_cfg" 2>/dev/null | head -n 1 | tr -d '\r')"
+  [ "$_b" = "1" ] || return 1
+  _tmp="${_cfg}.onepps.$$"
+  (umask 077; sed 's/^boot_apply=.*/boot_apply=0/' "$_cfg" > "$_tmp") || { rm -f "$_tmp"; return 1; }
+  mv -f "$_tmp" "$_cfg" || { rm -f "$_tmp"; return 1; }
+  sync
+  return 0
+}
+
 disable_opd_conf_boot() {
   _cfg="$1"
   _force_create="${2:-0}"
@@ -124,6 +136,9 @@ disable_ksu_autoboot() {
     KSU_BOOT_DISABLED=1
   fi
   if disable_ufcs_conf_boot "$PJX_KSU_STATE_DIR/ufcs.conf"; then
+    KSU_BOOT_DISABLED=1
+  fi
+  if disable_batt_unlock_conf_boot "$PJX_KSU_STATE_DIR/batt_unlock/config.conf"; then
     KSU_BOOT_DISABLED=1
   fi
   if kill_watch_lock "/dev/.onepps_boot_watch.lock" "boot_watch"; then
@@ -191,6 +206,13 @@ disable_standalone_autoboot() {
     STANDALONE_BOOT_DISABLED=1
   fi
   if disable_ufcs_conf_boot "$LEGACY_GENERIC_UFCS_CFG"; then
+    STANDALONE_BOOT_DISABLED=1
+  fi
+  if disable_batt_unlock_conf_boot "$SHARED_ONEPPS_DIR/state/batt_unlock/config.conf"; then
+    STANDALONE_BOOT_DISABLED=1
+  fi
+  if [ -e "$SERVICE_DIR/onepps_batt_unlock_boot.sh" ]; then
+    rm -f "$SERVICE_DIR/onepps_batt_unlock_boot.sh" 2>/dev/null || true
     STANDALONE_BOOT_DISABLED=1
   fi
 

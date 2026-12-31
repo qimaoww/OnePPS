@@ -95,5 +95,12 @@ emit_common_diag_sections() {
     fast_chg_type otg_online usb_status typec_cc_orientation water_detected connector_temp \
     usb_temp1 usb_temp2 pd_svooc pps_max_watt adapter_id real_type usb_type
   diag_dump_sysfs_nodes /sys/class/oplus_chg/common oplus/common \
-    cool_down cpa_current_type cpa_supported_type parallel_chg_mos_status smart_charging_screenoff
+    cool_down cpa_current_type cpa_supported_type parallel_chg_mos_status smart_charging_screenoff \
+    dec_delta deep_dischg_counts deep_dischg_count_cali deep_dischg_ratio_thr
+  diag_dump_sysfs_nodes /proc/charger proc/charger dec_cv_cc reserve_soc_debug
+  diag_dump_sysfs_nodes /sys/module/oplus_batt_unlock/parameters oplus_batt_unlock \
+    ko_rev status failure_code cfi_hashes_match param_cfi_match module_pinned \
+    has_term has_shutdown has_fv_max has_fv_min \
+    active_term_mv active_shutdown_mv active_fv_max_mv active_fv_min_mv \
+    eff_term_mv eff_shutdown_mv eff_fv_max_mv eff_fv_min_mv
 }

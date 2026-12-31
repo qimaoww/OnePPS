@@ -22,7 +22,7 @@ import io.github.qimaoww.onepps.ui.widget.OnePpsIcons;
  * delegating pane rendering to HomeDynamicPane, HomeDtboSection, and HomeUfcsCard.
  */
 public final class HomeControlSection {
-    public interface Host extends HomeDtboSection.Host {
+    public interface Host extends HomeDtboSection.Host, HomeBattUnlockCard.Host {
         boolean isBusy();
         boolean isDtboBusy();
         void onShowPpsHelp();
@@ -37,6 +37,7 @@ public final class HomeControlSection {
     private final HomeDynamicPane dynamicPane;
     private final HomeDtboSection dtboSection;
     private final HomeUfcsCard ufcsCard;
+    private final HomeBattUnlockCard battUnlockCard;
 
     private LinearLayout controlCard;
     private OnePpsIcons.CardIconView ctlTitleIcon;
@@ -57,6 +58,7 @@ public final class HomeControlSection {
         this.dynamicPane = new HomeDynamicPane(ctx, pal, initialWatt, initialUserTouched, host);
         this.dtboSection = new HomeDtboSection(ctx, pal, host);
         this.ufcsCard = new HomeUfcsCard(ctx, pal, host);
+        this.battUnlockCard = new HomeBattUnlockCard(ctx, pal, host);
     }
 
     public int getSelectedWatt() {
@@ -159,6 +161,10 @@ public final class HomeControlSection {
         return ufcsCard.build();
     }
 
+    public LinearLayout buildBattUnlockCard() {
+        return battUnlockCard.build();
+    }
+
     private LinearLayout buildEngineTabItem(String label) {
         LinearLayout tab = new LinearLayout(ctx);
         tab.setOrientation(LinearLayout.HORIZONTAL);
@@ -186,6 +192,7 @@ public final class HomeControlSection {
     public void setBusy(boolean locked) {
         dynamicPane.setBusy(locked);
         ufcsCard.setBusy(locked);
+        battUnlockCard.setBusy(locked);
     }
 
     public void prepareEngineTabTransition() {
@@ -321,6 +328,7 @@ public final class HomeControlSection {
         }
 
         ufcsCard.render(capUfcs, ufcsDisabled, ufcsBoot, locked, firstStatusRendered);
+        battUnlockCard.render(d, locked, firstStatusRendered);
     }
 
     public void applyKoBanner(DriverStatusHelper.EvalResult eval, boolean firstStatusRendered) {

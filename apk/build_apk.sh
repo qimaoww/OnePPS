@@ -229,7 +229,20 @@ if [ "$OPD_COUNT" -lt 1 ]; then
   echo "No OPD2407 kernel modules verified!" >&2
   exit 1
 fi
-echo "Verified universal payloads: PJX110 (1 GKI6.1 KO / 21 firmwares) + OPD2407 ($OPD_COUNT KOs)"
+
+BU_LIB="$STAGE/assets/payload/lib/batt_unlock.sh"
+BU_KO="$STAGE/assets/payload/common/oplus_batt_unlock.ko"
+EXP_BU_KO="$(sed -n 's/^BU_EXPECTED_KO_SHA="\([0-9a-f]\{64\}\)"$/\1/p' "$BU_LIB" | head -n 1)"
+ACT_BU_KO="$(sha256_file "$BU_KO")"
+if [ -z "$EXP_BU_KO" ] || [ "$ACT_BU_KO" != "$EXP_BU_KO" ]; then
+  echo "Common oplus_batt_unlock.ko SHA-256 mismatch: actual=$ACT_BU_KO expected=$EXP_BU_KO" >&2
+  exit 1
+fi
+if ! grep -Fq "$ACT_BU_KO" "$APK_DIR/build_apk.ps1"; then
+  echo "apk/build_apk.ps1 oplus_batt_unlock.ko SHA-256 constant is out of sync with payload!" >&2
+  exit 1
+fi
+echo "Verified universal payloads: PJX110 (1 GKI6.1 KO / 21 firmwares) + OPD2407 ($OPD_COUNT KOs) + BattUnlock (1 zero-offset GKI6.1 KO)"
 
 # 1. Compile resources
 echo "[1/6] aapt2 compile..."

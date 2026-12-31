@@ -65,6 +65,7 @@ public final class HomeBackendController {
     public boolean diagExporting = false;
     public boolean updateChecking = false;
     private boolean startupUpdatePrompted = false;
+    private volatile boolean battUnlockSuDenied = false;
     public UpdateChecker.CheckResult availableUpdate = null;
 
     public Map<String, String> lastDtbo = null;
@@ -96,6 +97,16 @@ public final class HomeBackendController {
                 t.usbPSample, t.cellVSample, t.pluggedOnline, t.statusFull);
     }
 
+    private void mergeBattUnlockIfDaemon(Context appCtx, Map<String, String> data, boolean viaDaemon) {
+        if (!viaDaemon || data == null || data.containsKey("cap_batt_unlock") || battUnlockSuDenied) return;
+        RootShell.Result buRes = RootShell.callCtl(appCtx, "batt_unlock_status", "");
+        if (buRes != null && buRes.code == 0) {
+            data.putAll(RootShell.parseKv(buRes.stdout));
+        } else if (buRes != null && (buRes.code == RootShell.ERR_ROOT_DENIED || buRes.code == 22)) {
+            battUnlockSuDenied = true;
+        }
+    }
+
     public void fetchStatus(boolean silent) {
         final Context appCtx = act.getApplicationContext();
         final long mySeq = stateSeq.get();
@@ -104,6 +115,7 @@ public final class HomeBackendController {
             RootShell.Result res = RootShell.callCtl(appCtx, "status", "");
             Map<String, String> parsed = (res.code == 0) ? RootShell.parseKv(res.stdout) : null;
             if (parsed != null && !parsed.isEmpty() && mySeq == stateSeq.get()) {
+                mergeBattUnlockIfDaemon(appCtx, parsed, res.viaDaemon);
                 recordFreshSampleBg(appCtx, parsed);
             }
             mainHandler.post(() -> {
@@ -136,6 +148,7 @@ public final class HomeBackendController {
             RootShell.Result stRes = RootShell.callCtl(appCtx, "status", "");
             Map<String, String> stData = (stRes != null && stRes.code == 0) ? RootShell.parseKv(stRes.stdout) : null;
             if (stData != null && !stData.isEmpty() && mySeq == stateSeq.get()) {
+                mergeBattUnlockIfDaemon(appCtx, stData, stRes.viaDaemon);
                 recordFreshSampleBg(appCtx, stData);
             }
             final RootShell.Result logRes = dialogLogsHolder != null ? RootShell.callCtl(appCtx, "logs", "") : null;
@@ -185,6 +198,7 @@ public final class HomeBackendController {
         dtboNeedsReboot = false;
         dtboPendingTargetLabel = "";
         lastLogs = "";
+        battUnlockSuDenied = false;
         host.onChannelResetForSwitch();
 
         final Context appCtx = act.getApplicationContext();
@@ -192,7 +206,10 @@ public final class HomeBackendController {
             RootShell.Result syncRes = RootShell.syncChannelMode(appCtx, resolved);
             RootShell.Result stRes = RootShell.callCtl(appCtx, "status", "");
             Map<String, String> freshData = (stRes != null && stRes.code == 0) ? RootShell.parseKv(stRes.stdout) : null;
-            if (freshData != null && !freshData.isEmpty()) recordFreshSampleBg(appCtx, freshData);
+            if (freshData != null && !freshData.isEmpty()) {
+                mergeBattUnlockIfDaemon(appCtx, freshData, stRes.viaDaemon);
+                recordFreshSampleBg(appCtx, freshData);
+            }
             mainHandler.post(() -> {
                 if (!host.isAlive()) return;
                 busy = false;

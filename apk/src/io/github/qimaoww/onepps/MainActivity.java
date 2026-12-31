@@ -31,6 +31,7 @@ import io.github.qimaoww.onepps.core.RootShell;
 import io.github.qimaoww.onepps.core.UpdateChecker;
 import io.github.qimaoww.onepps.data.ChargeArchiveStore;
 import io.github.qimaoww.onepps.ui.battery.BatteryDetailsView;
+import io.github.qimaoww.onepps.ui.dialog.BattUnlockDialogs;
 import io.github.qimaoww.onepps.ui.dialog.MainDialogs;
 import io.github.qimaoww.onepps.ui.dialog.OnePpsDialog;
 import io.github.qimaoww.onepps.ui.home.DriverStatusHelper;
@@ -368,6 +369,10 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             uLp.topMargin = UiKit.dp(this, 16);
             rightCol.addView(controlSection.buildUfcsCard(), uLp);
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            bLp.topMargin = UiKit.dp(this, 16);
+            rightCol.addView(controlSection.buildBattUnlockCard(), bLp);
 
             LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 49f);
             leftLp.rightMargin = UiKit.dp(this, 9);
@@ -383,7 +388,8 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
             stack.setOrientation(LinearLayout.VERTICAL);
             UiKit.addCardSpacing(this, stack, meterSection.buildMeterCard(scopeStore, scopeChannel), 14);
             UiKit.addCardSpacing(this, stack, controlSection.buildControlCard(), 14);
-            UiKit.addCardSpacing(this, stack, controlSection.buildUfcsCard(), 0);
+            UiKit.addCardSpacing(this, stack, controlSection.buildUfcsCard(), 14);
+            UiKit.addCardSpacing(this, stack, controlSection.buildBattUnlockCard(), 0);
             connectedWrap = stack;
             contentWrap.addView(stack, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -765,6 +771,35 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
         @Override public boolean isDtboBusy() { return act.backend.dtboBusy; }
         @Override public void onShowPpsHelp() { MainDialogs.showPpsHelp(act, act.pal, act.currentPowerMode, act.currentCapDtbo); }
         @Override public void onShowUfcsHelp() { MainDialogs.showUfcsHelp(act, act.pal); }
+        @Override public void onShowBattUnlockHelp() { BattUnlockDialogs.showHelp(act, act.pal); }
+        @Override public void onConfirmBattUnlockStock() {
+            BattUnlockDialogs.showStockConfirm(act, act.pal,
+                    () -> act.backend.runMutation("batt_unlock_preset", "stock", "", "已恢复全部解容参数为原厂策略"));
+        }
+        @Override public void onConfirmBattUnlockStandard(Map<String, String> st) {
+            BattUnlockDialogs.showStandardConfirm(act, act.pal, st,
+                    () -> act.backend.runMutation("batt_unlock_preset", "standard", "", "已启用标准解容"));
+        }
+        @Override public void onConfirmToggleReserveSoc(boolean disableReserve) {
+            BattUnlockDialogs.confirmToggleReserveSoc(act, act.pal, disableReserve,
+                    () -> act.backend.runMutation("batt_unlock_param", "reserve_soc", disableReserve ? "1" : "0",
+                            disableReserve ? "已解除 3% 预留电量" : "已恢复原厂 3% 预留电量"));
+        }
+        @Override public void onOpenBattUnlockSingleParam(String key, Map<String, String> st) {
+            BattUnlockDialogs.showSingleParamDialog(act, act.pal, key, st,
+                    (k, v) -> act.backend.runMutation("batt_unlock_param", k, String.valueOf(v), "参数已更新"),
+                    act::showFloatingToast);
+        }
+        @Override public void onOpenBattUnlockBatchCustom(Map<String, String> st) {
+            BattUnlockDialogs.showBatchCustomDialog(act, act.pal, st,
+                    (t, s, fx, fn, dd) -> act.backend.runMutation(
+                            "batt_unlock_batch", t + "," + s + "," + fx + "," + fn + "," + dd, "", "已应用自定义解容参数"),
+                    act::showFloatingToast);
+        }
+        @Override public void onConfirmClearDeepCounts(int count) {
+            BattUnlockDialogs.confirmClearDeepCounts(act, act.pal, count,
+                    () -> act.backend.runMutation("batt_unlock_param", "clear_deep", "0", "已归零深放计数"));
+        }
         @Override public void onSwitchEngineTab(boolean toDtbo) { act.switchEngineTab(toDtbo); }
         @Override public void onRunMutation(String action, String arg1, String arg2, String okMsg) {
             act.backend.runMutation(action, arg1, arg2, okMsg);

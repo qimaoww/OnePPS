@@ -19,7 +19,7 @@ import java.util.Map;
  * - Combines kernel sysfs nodes (usb/fast_chg_type 1..6, battery/ppschg_ing 1..4,
  *   voocchg_ing, wireless/online, usb_type) with Android 14+ & legacy mappings:
  *     usb_fast_chg_type: 1=VOOC, 2=SUPERVOOC, 3=PD, 4=QC, 5=PPS, 6=UFCS
- *     pps_chg_mode / ppschg_ing: 1=私有 PPS, 2=公有 PPS, 3=公有 UFCS, 4=私有 UFCS
+ *     pps_chg_mode / ppschg_ing: 1=Private PPS, 2=Public PPS, 3=Public UFCS, 4=Private UFCS
  * - Single source of truth shared by MainActivity, ChargeMonitorService, and ChargeHistoryActivity.
  */
 public final class OplusProtocolHelper {
@@ -443,7 +443,7 @@ public final class OplusProtocolHelper {
      * @param tech            ADDITIONAL_BATTERY_CHANGED "chargertechnology" (-1 if unavailable)
      * @param usbFastChgType  /sys/class/oplus_chg/usb/fast_chg_type (-1=unavailable, 0=none,
      *                        1=VOOC, 2=SVOOC, 3=PD, 4=QC, 5=PPS, 6=UFCS)
-     * @param ppsMode         ppschg_ing / pps_chg_mode (1=私有PPS,2=公有PPS,3=公有UFCS,4=私有UFCS)
+     * @param ppsMode         ppschg_ing / pps_chg_mode (1=Private PPS, 2=Public PPS, 3=Public UFCS, 4=Private UFCS)
      * @param voocActive      /sys/class/oplus_chg/battery/voocchg_ing (1 when VOOC/SVOOC active)
      * @param rawUsbProto     /sys/class/power_supply/usb/usb_type active bracket or real_type/type
      */
@@ -543,22 +543,22 @@ public final class OplusProtocolHelper {
     }
 
     private static String mapPpsModeOrDefault(int ppsMode, String def) {
-        if (ppsMode == 1) return "私有 PPS";
-        if (ppsMode == 2) return "公有 PPS";
+        if (ppsMode == 1) return "Private PPS";
+        if (ppsMode == 2) return "Public PPS";
         return def;
     }
 
     private static String mapUfcsModeOrDefault(int ppsMode, String def) {
-        if (ppsMode == 3) return "公有 UFCS";
-        if (ppsMode == 4) return "私有 UFCS";
+        if (ppsMode == 3) return "Public UFCS";
+        if (ppsMode == 4) return "Private UFCS";
         return def;
     }
 
     private static String mapPpsOrUfcsStrict(int ppsMode) {
-        if (ppsMode == 1) return "私有 PPS";
-        if (ppsMode == 2) return "公有 PPS";
-        if (ppsMode == 3) return "公有 UFCS";
-        if (ppsMode == 4) return "私有 UFCS";
+        if (ppsMode == 1) return "Private PPS";
+        if (ppsMode == 2) return "Public PPS";
+        if (ppsMode == 3) return "Public UFCS";
+        if (ppsMode == 4) return "Private UFCS";
         return null;
     }
 

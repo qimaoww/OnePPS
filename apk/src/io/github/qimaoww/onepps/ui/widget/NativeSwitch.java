@@ -145,6 +145,11 @@ public final class NativeSwitch extends View {
 
         public static ToggleRow addTo(Context ctx, ThemePalette pal, LinearLayout parent,
                                       String title, LockCheck lockCheck, ToggleCallback cb) {
+            return addTo(ctx, pal, parent, title, lockCheck, true, cb);
+        }
+
+        public static ToggleRow addTo(Context ctx, ThemePalette pal, LinearLayout parent,
+                                      String title, LockCheck lockCheck, boolean autoFlip, ToggleCallback cb) {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -166,7 +171,7 @@ public final class NativeSwitch extends View {
                 if ((lockCheck != null && lockCheck.isLocked()) || !sw.isEnabled()) return;
                 MotionFx.hapticTick(v);
                 boolean next = !sw.isChecked();
-                sw.setChecked(next);
+                if (autoFlip) sw.setChecked(next);
                 if (cb != null) cb.onToggle(next);
             };
             sw.setOnClickListener(toggleAction);

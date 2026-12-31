@@ -217,7 +217,11 @@ foreach ($line in Get-Content $OpdShaFile) {
   if ($actual -ne $expected) { throw "OPD2407 KO SHA-256 mismatch for ${kver}: actual=$actual expected=$expected" }
   $OpdCount++
 }
-Write-Host "Verified universal payloads: PJX110 (1 GKI6.1 KO / 21 firmwares) + OPD2407 ($OpdCount KOs / 14 firmwares)"
+$BuKo = Join-Path $Stage "assets\payload\common\oplus_batt_unlock.ko"
+if ((Get-FileHash $BuKo -Algorithm SHA256).Hash.ToLower() -ne "4670926856f1eaf3282e1867419cf4eeb162c6b814fce3ce112af5326116bc2d") {
+  throw "Common oplus_batt_unlock.ko SHA-256 mismatch!"
+}
+Write-Host "Verified universal payloads: PJX110 (1 GKI6.1 KO / 21 firmwares) + OPD2407 ($OpdCount KOs / 14 firmwares) + BattUnlock (1 zero-offset GKI6.1 KO)"
 
 # 1. Compile resources
 Write-Host "[1/6] aapt2 compile..."

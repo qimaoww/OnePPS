@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public final class RootShell {
     public static final String WORK_DIR = "/data/adb/onepps";
-    public static final String PAYLOAD_STAMP = "129_r10_modular";
+    public static final String PAYLOAD_STAMP = "131_r15_batt_unlock";
     public static final String DAEMON_SOCKET = "onepps_ctl";
     public static final int ERR_ROOT_DENIED = -13;
     public static final int ERR_CHANNEL_UNAVAILABLE = -14;
@@ -47,7 +47,8 @@ public final class RootShell {
     private static final Set<String> ALLOWED_ACTIONS = new HashSet<>(Arrays.asList(
             "status", "apply", "disable", "set_boost", "set_pps_first",
             "set_autoboot", "clear_fuse", "set_ufcs", "logs", "diag",
-            "dtbo_status", "dtbo_mode", "dtbo_apply", "reboot"
+            "dtbo_status", "dtbo_mode", "dtbo_apply", "reboot",
+            "batt_unlock_status", "batt_unlock_preset", "batt_unlock_param", "batt_unlock_batch"
     ));
 
     private static volatile boolean payloadSynced = false;
@@ -501,6 +502,10 @@ public final class RootShell {
                     "  find '" + WORK_DIR + "/lib' -type d -exec chmod 755 {} + && " +
                     "  find '" + WORK_DIR + "/lib' -type f -exec chmod 644 {} +; " +
                     "fi && " +
+                    "if [ -d '" + WORK_DIR + "/common' ]; then " +
+                    "  find '" + WORK_DIR + "/common' -type d -exec chmod 755 {} + && " +
+                    "  find '" + WORK_DIR + "/common' -type f -exec chmod 644 {} +; " +
+                    "fi && " +
                     "if [ -d '" + WORK_DIR + "/devices' ]; then " +
                     "  find '" + WORK_DIR + "/devices' -type d -exec chmod 755 {} + && " +
                     "  find '" + WORK_DIR + "/devices' -type f -name '*.sh' -exec chmod 755 {} + && " +
@@ -557,37 +562,19 @@ public final class RootShell {
         }
         String c1 = arg1 == null ? "" : arg1.trim();
         String c2 = arg2 == null ? "" : arg2.trim();
-        if ("dtbo_mode".equals(action)) {
-            if (!("enable".equals(c1) || "recheck".equals(c1) || "promote".equals(c1) || "select_static".equals(c1)) || !c2.isEmpty()) {
-                return new Result(-22, "", "参数格式无效");
-            }
-        } else if ("dtbo_apply".equals(action)) {
-            if (!("stock".equals(c1) || "pps33".equals(c1) || "pps55".equals(c1)) || !c2.isEmpty()) {
-                return new Result(-22, "", "参数格式无效");
-            }
-        } else {
-            if (!c1.isEmpty() && !c1.matches("^[0-9]{1,3}$")) {
-                return new Result(-22, "", "参数格式无效");
-            }
-            if (!c2.isEmpty() && !c2.matches("^[0-9]{1,3}$")) {
-                return new Result(-22, "", "参数格式无效");
-            }
+        if (!isValidCtlArgs(action, c1, c2)) {
+            return new Result(-22, "", "参数格式无效");
         }
 
-        long timeout;
-        if ("dtbo_mode".equals(action) || "dtbo_apply".equals(action)) {
-            timeout = 95000;
-        } else if ("dtbo_status".equals(action)) {
-            timeout = 65000;
-        } else if ("diag".equals(action)) {
-            timeout = 35000;
-        } else if ("apply".equals(action) || "disable".equals(action) || "set_boost".equals(action)) {
-            timeout = 15000;
-        } else {
-            timeout = 10000;
-        }
+        long timeout = ("dtbo_mode".equals(action) || "dtbo_apply".equals(action)) ? 95000
+                : "dtbo_status".equals(action) ? 65000
+                : "diag".equals(action) ? 35000
+                : ("apply".equals(action) || "disable".equals(action) || "set_boost".equals(action)
+                        || action.startsWith("batt_unlock_")) ? 15000
+                : 10000;
 
         String channelMode = getChannelMode(ctx);
+        boolean isBattUnlockAction = action.startsWith("batt_unlock_");
         boolean forceRoot = CHANNEL_ROOT.equals(channelMode);
         boolean forceKsu = CHANNEL_KSU.equals(channelMode);
 
@@ -597,7 +584,7 @@ public final class RootShell {
             Result daemonRes = callDaemon(action, c1, c2, (int) timeout);
             if (daemonRes != null) {
                 if (daemonRes.code == 22 && "INVALID_CMD".equals(daemonRes.stderr.trim())
-                        && (action.startsWith("dtbo_") || "reboot".equals(action) || "diag".equals(action))) {
+                        && (action.startsWith("dtbo_") || "reboot".equals(action) || "diag".equals(action) || isBattUnlockAction)) {
                     oldDaemonReject = true;
                 } else {
                     return daemonRes;
@@ -612,24 +599,22 @@ public final class RootShell {
                 if ("diag".equals(action)) {
                     return new Result(ERR_DAEMON_DIAG_UNSUPPORTED, "", "当前 KSU 模块版本暂不支持免 Root 完整诊断指令，已降级为基础诊断");
                 }
+                if (isBattUnlockAction) {
+                    return new Result(22, "", "当前 KSU 模块版本暂不支持免 Root 电池解容，请升级模块或授予 Root 权限");
+                }
                 return new Result(22, "", "当前 KSU 模块不支持 KSU 联动控制 DTBO，请升级模块或授予 Root 权限");
             }
             if (init.code == ERR_ROOT_DENIED) {
-                if (forceRoot) {
-                    return new Result(ERR_ROOT_DENIED, "", "当前已锁定「独立 Root」，请授予 Root 权限或切换通道");
-                }
-                if (forceKsu) {
-                    return new Result(ERR_CHANNEL_UNAVAILABLE, "", "未检测到已启用的 KSU 模块联动通道，请先启用模块或切换为「独立 Root」");
-                }
+                if (forceRoot) return new Result(ERR_ROOT_DENIED, "", "当前已锁定「独立 Root」，请授予 Root 权限或切换通道");
+                if (forceKsu) return new Result(ERR_CHANNEL_UNAVAILABLE, "", "未检测到已启用的 KSU 模块联动通道，请先启用模块或切换为「独立 Root」");
             }
             return init;
         }
 
         StringBuilder cmd = new StringBuilder();
-        if (forceRoot) {
-            cmd.append("export ONEPPS_FORCE_STANDALONE=1; ");
-        } else if (forceKsu) {
-            cmd.append("export ONEPPS_FORCE_KSU=1; ");
+        if (!isBattUnlockAction) {
+            if (forceRoot) cmd.append("export ONEPPS_FORCE_STANDALONE=1; ");
+            else if (forceKsu) cmd.append("export ONEPPS_FORCE_KSU=1; ");
         }
         cmd.append("/system/bin/sh '").append(WORK_DIR).append("/onepps_ctl.sh' ").append(action);
         if (!c1.isEmpty()) cmd.append(' ').append(c1);
@@ -646,11 +631,31 @@ public final class RootShell {
         }
         if (forceKsu && res.code == 14) {
             String msg = res.stderr.trim().isEmpty()
-                    ? "未检测到已启用的 KSU 模块，请先启用模块或切换为「独立 Root」"
-                    : res.stderr.trim();
+                    ? "未检测到已启用的 KSU 模块，请先启用模块或切换为「独立 Root」" : res.stderr.trim();
             return new Result(ERR_CHANNEL_UNAVAILABLE, res.stdout, msg);
         }
         return res;
+    }
+
+    private static boolean isValidCtlArgs(String action, String c1, String c2) {
+        if ("dtbo_mode".equals(action)) {
+            return ("enable".equals(c1) || "recheck".equals(c1) || "promote".equals(c1) || "select_static".equals(c1)) && c2.isEmpty();
+        }
+        if ("dtbo_apply".equals(action)) {
+            return ("stock".equals(c1) || "pps33".equals(c1) || "pps55".equals(c1)) && c2.isEmpty();
+        }
+        if ("batt_unlock_status".equals(action)) return c1.isEmpty() && c2.isEmpty();
+        if ("batt_unlock_preset".equals(action)) return ("stock".equals(c1) || "standard".equals(c1)) && c2.isEmpty();
+        if ("batt_unlock_param".equals(action)) {
+            return ("term".equals(c1) || "shut".equals(c1) || "fv_max".equals(c1) || "fv_min".equals(c1)
+                    || "fv_both".equals(c1) || "dec_delta".equals(c1) || "reserve_soc".equals(c1)
+                    || "boot".equals(c1) || "clear_deep".equals(c1) || "clear_fuse".equals(c1))
+                    && c2.matches("^[0-9]{1,4}$");
+        }
+        if ("batt_unlock_batch".equals(action)) {
+            return c1.matches("^[0-9]{1,4},[0-9]{1,4},[0-9]{1,4},[0-9]{1,4},[0-9]{1,3}$") && c2.isEmpty();
+        }
+        return (c1.isEmpty() || c1.matches("^[0-9]{1,3}$")) && (c2.isEmpty() || c2.matches("^[0-9]{1,3}$"));
     }
 
     public static String probeChannelSnapshot(Context ctx) {
