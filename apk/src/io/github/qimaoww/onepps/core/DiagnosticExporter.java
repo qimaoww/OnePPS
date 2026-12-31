@@ -412,7 +412,7 @@ public final class DiagnosticExporter {
         if (modVer.contains("需升级")) {
             list.add(new Finding(SEV_ERR, "模块", "检测到旧版 KSU 模块 (" + modVer + ")，请升级并重启"));
         } else if (ti.oldDaemonDiagUnsupported) {
-            list.add(new Finding(SEV_WARN, "模块", "当前 KSU 模块未支持完整 diag 指令，升级至 rc13+ 可免 Root 满血采集"));
+            list.add(new Finding(SEV_WARN, "模块", "当前 KSU 模块未支持完整 diag 指令，升级至 rc13+ 可通过 KSU 联动完整采集"));
         }
 
         // 2. Kernel .ko version / channel / symbol checks

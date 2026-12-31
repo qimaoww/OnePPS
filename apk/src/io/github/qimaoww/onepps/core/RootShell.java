@@ -597,10 +597,10 @@ public final class RootShell {
         if (init.code != 0) {
             if (oldDaemonReject) {
                 if ("diag".equals(action)) {
-                    return new Result(ERR_DAEMON_DIAG_UNSUPPORTED, "", "当前 KSU 模块版本暂不支持免 Root 完整诊断指令，已降级为基础诊断");
+                    return new Result(ERR_DAEMON_DIAG_UNSUPPORTED, "", "当前 KSU 模块版本暂不支持 KSU 联动完整诊断指令，已降级为基础诊断");
                 }
                 if (isBattUnlockAction) {
-                    return new Result(22, "", "当前 KSU 模块版本暂不支持免 Root 电池解容，请升级模块或授予 Root 权限");
+                    return new Result(22, "", "当前 KSU 模块版本暂不支持 KSU 联动电池解容，请升级模块或授予 Root 权限");
                 }
                 return new Result(22, "", "当前 KSU 模块不支持 KSU 联动控制 DTBO，请升级模块或授予 Root 权限");
             }
