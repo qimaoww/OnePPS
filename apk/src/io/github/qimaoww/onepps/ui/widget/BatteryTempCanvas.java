@@ -44,6 +44,7 @@ public final class BatteryTempCanvas extends View {
     private final Path areaPath = new Path();
 
     private List<ChargeArchiveStore.Sample> samples = new ArrayList<>();
+    private boolean chargingCycle = true;
     private double tMin = 20, tMax = 50;
     private int scrubIdx = -1;
     private float lastPlotL, lastPlotR;
@@ -96,6 +97,7 @@ public final class BatteryTempCanvas extends View {
     }
 
     public void setData(List<ChargeArchiveStore.Sample> raw, boolean chargingCycle) {
+        this.chargingCycle = chargingCycle;
         samples = BatteryFormatters.downsample(raw, 360);
         if (scrubIdx >= samples.size()) scrubIdx = -1;
         double lo = Double.POSITIVE_INFINITY, hi = Double.NEGATIVE_INFINITY;
@@ -153,13 +155,15 @@ public final class BatteryTempCanvas extends View {
 
         int n = samples.size();
         if (n == 0) return;
-        int denom = Math.max(1, n - 1);
+        long startTs = samples.get(0).ts;
+        long spanMs = Math.max(0L, samples.get(n - 1).ts - startTs);
 
         List<Pt> pts = new ArrayList<>();
         for (int i = 0; i < n; i++) {
             ChargeArchiveStore.Sample s = samples.get(i);
             if (!Double.isNaN(s.temp)) {
-                float x = n == 1 ? plotR : (plotL + (i / (float) denom) * plotW);
+                float x = (n == 1 || spanMs <= 0L) ? plotR
+                        : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
                 pts.add(new Pt(x, mapY(s.temp, plotT, plotH)));
             }
         }
@@ -191,7 +195,8 @@ public final class BatteryTempCanvas extends View {
 
         if (scrubIdx >= 0 && scrubIdx < n) {
             ChargeArchiveStore.Sample s = samples.get(scrubIdx);
-            float sx = n == 1 ? plotR : (plotL + (scrubIdx / (float) denom) * plotW);
+            float sx = (n == 1 || spanMs <= 0L) ? plotR
+                    : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
             canvas.drawLine(sx, plotT, sx, plotB, scrubLine);
             if (!Double.isNaN(s.temp)) {
                 float sy = mapY(s.temp, plotT, plotH);
@@ -201,7 +206,8 @@ public final class BatteryTempCanvas extends View {
         }
 
         float ty = h - d * 3f;
-        long totalMs = BatteryFormatters.computeActiveElapsedMs(samples, n - 1);
+        long totalMs = spanMs;
+        boolean clockAxis = !chargingCycle && totalMs >= 30L * 60_000L;
         int tickCount = (n >= 4 && totalMs >= 4000L) ? 5 : 2;
         for (int ti = 0; ti < tickCount; ti++) {
             float frac = ti / (float) Math.max(1, tickCount - 1);
@@ -209,7 +215,14 @@ public final class BatteryTempCanvas extends View {
             if (ti == 0) timePaint.setTextAlign(Paint.Align.LEFT);
             else if (ti == tickCount - 1) timePaint.setTextAlign(Paint.Align.RIGHT);
             else timePaint.setTextAlign(Paint.Align.CENTER);
-            String lbl = ti == 0 ? "0" : (n < 2 ? "实时" : BatteryFormatters.formatElapsedCompact(Math.round(totalMs * frac)));
+            String lbl;
+            if (n < 2) {
+                lbl = ti == 0 ? "0" : "实时";
+            } else if (clockAxis) {
+                lbl = BatteryFormatters.formatClockHm(startTs + Math.round(totalMs * frac));
+            } else {
+                lbl = ti == 0 ? "0" : BatteryFormatters.formatElapsedCompact(Math.round(totalMs * frac));
+            }
             canvas.drawText(lbl, tx, ty, timePaint);
         }
     }
@@ -219,7 +232,11 @@ public final class BatteryTempCanvas extends View {
         if (n == 0) return;
         float span = Math.max(1f, lastPlotR - lastPlotL);
         float frac = Math.max(0f, Math.min(1f, (x - lastPlotL) / span));
-        int idx = Math.min(n - 1, Math.round(frac * (n - 1)));
+        long startTs = samples.get(0).ts;
+        long spanMs = Math.max(0L, samples.get(n - 1).ts - startTs);
+        int idx = spanMs > 0L
+                ? BatteryFormatters.findNearestByTime(samples, startTs + Math.round(frac * spanMs))
+                : Math.min(n - 1, Math.round(frac * (n - 1)));
         if (idx != scrubIdx && scrubListener != null) scrubListener.onScrubChanged(idx);
     }
 

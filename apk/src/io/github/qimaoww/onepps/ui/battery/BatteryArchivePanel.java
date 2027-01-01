@@ -13,6 +13,7 @@ import android.widget.TextView;
 
 import java.util.List;
 
+import io.github.qimaoww.onepps.core.SystemBatteryStats;
 import io.github.qimaoww.onepps.data.ChargeArchiveStore;
 import io.github.qimaoww.onepps.ui.dialog.OnePpsDialog;
 import io.github.qimaoww.onepps.ui.theme.MotionFx;
@@ -225,7 +226,8 @@ final class BatteryArchivePanel {
         archiveRowsWrap.animate().alpha(1f).translationY(0f).setDuration(200L).setInterpolator(MotionFx.EASE_OUT).start();
     }
 
-    void renderList(List<ChargeArchiveStore.SessionMeta> archives, boolean archiveTabCharging, long selectedArchiveId) {
+    void renderList(List<ChargeArchiveStore.SessionMeta> archives, boolean archiveTabCharging,
+                    long selectedArchiveId, SystemBatteryStats.Snapshot sysStats) {
         archiveRowsWrap.removeAllViews();
 
         boolean selLive = (selectedArchiveId < 0);
@@ -252,9 +254,25 @@ final class BatteryArchivePanel {
             }
         } else {
             ChargeArchiveStore.SessionMeta liveDis = store.getLiveDischargeSummary();
+            long appTrackedMs = liveDis != null ? (liveDis.screenOnMs + liveDis.screenOffMs) : 0L;
+            boolean useSysForRow = sysStats != null && sysStats.isValid()
+                    && (appTrackedMs < 60_000L || sysStats.timeOnBatteryMs > appTrackedMs * 1.15);
+            String liveSub;
+            if (useSysForRow) {
+                StringBuilder sb = new StringBuilder();
+                sb.append(BatteryFormatters.formatElapsedCompact(sysStats.timeOnBatteryMs))
+                        .append(" · 亮屏 ")
+                        .append(BatteryFormatters.formatElapsedCompact(sysStats.screenOnMs));
+                if (liveDis != null && liveDis.startSoc >= 0 && liveDis.endSoc >= 0) {
+                    sb.append(" · ").append(liveDis.startSoc).append("→").append(liveDis.endSoc).append("%");
+                }
+                liveSub = sb.toString();
+            } else {
+                liveSub = liveDis == null ? "暂无耗电采样" : BatteryFormatters.buildArchiveSubline(liveDis);
+            }
             addArchiveRow(
                     "当前耗电",
-                    liveDis == null ? "暂无耗电采样" : BatteryFormatters.buildArchiveSubline(liveDis),
+                    liveSub,
                     selLive ? "查看中" : "实时",
                     selLive,
                     () -> cb.onSelectLive(false),

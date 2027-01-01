@@ -63,6 +63,13 @@ public final class BatteryFormatters {
         String dur = formatElapsedCompact(m.effectiveDurationMs());
         StringBuilder sb = new StringBuilder();
         sb.append(dur);
+        if (!m.chargingSession && m.screenOnMs >= 60_000L) {
+            sb.append(" · 亮屏 ").append(formatElapsedCompact(m.screenOnMs));
+            if (m.startSoc >= 0 && m.endSoc >= 0) {
+                sb.append(" · ").append(m.startSoc).append("→").append(m.endSoc).append("%");
+            }
+            return sb.toString();
+        }
         if (m.startSoc >= 0 && m.endSoc >= 0) {
             sb.append(" · ").append(m.startSoc).append("→").append(m.endSoc).append("%");
         }
@@ -77,6 +84,35 @@ public final class BatteryFormatters {
 
     public static String formatDateTime(long ts) {
         return new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(ts));
+    }
+
+    public static String formatClockHm(long ts) {
+        return new SimpleDateFormat("HH:mm", Locale.US).format(new Date(ts));
+    }
+
+    public static float mapTimeX(long ts, long startTs, long spanMs, float plotL, float plotW) {
+        if (spanMs <= 0L) return plotL + plotW;
+        double frac = (double) (ts - startTs) / (double) spanMs;
+        if (frac < 0.0) frac = 0.0;
+        else if (frac > 1.0) frac = 1.0;
+        return plotL + (float) (frac * plotW);
+    }
+
+    public static int findNearestByTime(List<ChargeArchiveStore.Sample> pts, long targetTs) {
+        int n = pts == null ? 0 : pts.size();
+        if (n <= 1) return 0;
+        int lo = 0, hi = n - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (pts.get(mid).ts < targetTs) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo > 0) {
+            long dCur = Math.abs(pts.get(lo).ts - targetTs);
+            long dPrev = Math.abs(pts.get(lo - 1).ts - targetTs);
+            if (dPrev <= dCur) return lo - 1;
+        }
+        return lo;
     }
 
     public static String formatTimeRange(long startTs, long endTs) {
@@ -100,7 +136,18 @@ public final class BatteryFormatters {
         if (min < 60) return (min < 5 && rem > 0) ? (min + "m" + rem + "s") : (min + "m");
         long hr = min / 60;
         long rmin = min % 60;
-        return hr + "h" + rmin + "m";
+        return hr + "h" + (rmin < 10 ? "0" : "") + rmin + "m";
+    }
+
+    public static String formatDurationSpaced(long ms) {
+        long sec = Math.max(0L, ms / 1000L);
+        if (sec < 60) return sec + "s";
+        long min = sec / 60;
+        long rem = sec % 60;
+        if (min < 60) return rem > 0 && min < 20 ? (min + "m " + rem + "s") : (min + "m");
+        long hr = min / 60;
+        long rmin = min % 60;
+        return hr + "h " + (rmin < 10 ? "0" : "") + rmin + "m";
     }
 
     public static String formatWh(double wh, boolean charging) {
@@ -175,15 +222,69 @@ public final class BatteryFormatters {
         }
     }
 
+    /**
+     * Time-aware peak- & transition-preserving downsampler:
+     * keeps sparse screen-off samples evenly represented across real wall time while
+     * preserving screen-on transitions and peak power bursts within each time bucket.
+     */
     public static List<ChargeArchiveStore.Sample> downsample(List<ChargeArchiveStore.Sample> src, int maxN) {
         if (src == null) return new ArrayList<>();
-        if (src.size() <= maxN) return new ArrayList<>(src);
-        List<ChargeArchiveStore.Sample> out = new ArrayList<>(maxN);
-        double step = (double) (src.size() - 1) / (maxN - 1);
-        for (int i = 0; i < maxN; i++) {
-            int idx = Math.min(src.size() - 1, (int) Math.round(i * step));
-            out.add(src.get(idx));
+        int n = src.size();
+        if (n <= maxN || maxN < 4) return new ArrayList<>(src);
+
+        long startTs = src.get(0).ts;
+        long endTs = src.get(n - 1).ts;
+        long span = endTs - startTs;
+        if (span <= 0L) {
+            List<ChargeArchiveStore.Sample> out = new ArrayList<>(maxN);
+            double step = (double) (n - 1) / (maxN - 1);
+            for (int i = 0; i < maxN; i++) {
+                out.add(src.get(Math.min(n - 1, (int) Math.round(i * step))));
+            }
+            return out;
         }
+
+        // Partition interior points into equal time buckets; emit up to 2 key points per bucket
+        // (screen-state transition + power peak) so real-time geometry stays faithful <= maxN.
+        int bucketCount = Math.max(1, (maxN - 2) / 2);
+        List<ChargeArchiveStore.Sample> out = new ArrayList<>(maxN);
+        out.add(src.get(0));
+
+        int idx = 1;
+        for (int b = 0; b < bucketCount && idx < n - 1; b++) {
+            long bEnd = startTs + (long) (((double) (b + 1) / bucketCount) * span);
+            int firstIdx = -1;
+            int peakIdx = -1;
+            double peakP = -1.0;
+            int transIdx = -1;
+            while (idx < n - 1 && src.get(idx).ts <= bEnd) {
+                ChargeArchiveStore.Sample s = src.get(idx);
+                if (firstIdx < 0) firstIdx = idx;
+                double p = Double.isNaN(s.power) ? -1.0 : s.power;
+                if (p > peakP) {
+                    peakP = p;
+                    peakIdx = idx;
+                }
+                if (transIdx < 0 && s.screenOn >= 0 && src.get(idx - 1).screenOn >= 0
+                        && s.screenOn != src.get(idx - 1).screenOn) {
+                    transIdx = idx;
+                }
+                idx++;
+            }
+            if (firstIdx < 0) continue;
+            int chosenA = transIdx >= 0 ? transIdx : firstIdx;
+            int chosenB = peakIdx >= 0 ? peakIdx : firstIdx;
+            if (chosenA == chosenB) {
+                out.add(src.get(chosenA));
+            } else if (chosenA < chosenB) {
+                out.add(src.get(chosenA));
+                out.add(src.get(chosenB));
+            } else {
+                out.add(src.get(chosenB));
+                out.add(src.get(chosenA));
+            }
+        }
+        out.add(src.get(n - 1));
         return out;
     }
 

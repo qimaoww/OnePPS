@@ -65,7 +65,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
     private Toast activeToast;
     private ChargeArchiveStore scopeStore;
     private int scopeChannel = TelemetryScopeView.CH_CURRENT;
-    private String appVersionName = "1.3.1";
+    private String appVersionName = "1.3.2";
 
     // Modular controllers & sections
     private HomeBackendController backend;
@@ -667,7 +667,7 @@ public class MainActivity extends Activity implements ChargeMonitorService.State
                 return pi.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "1.2.9";
+        return "1.3.2";
     }
 
     public static String formatProtocolLabelPublic(Map<String, String> d, boolean charging) {

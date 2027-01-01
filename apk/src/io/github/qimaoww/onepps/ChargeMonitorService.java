@@ -440,6 +440,9 @@ public class ChargeMonitorService extends Service {
 
     void onScreenStateChanged(boolean screenOn) {
         if (!running) return;
+        if (store != null) {
+            store.onScreenStateChanged(screenOn);
+        }
         if (screenOn) {
             triggerPollNow(false);
         } else {
@@ -505,9 +508,10 @@ public class ChargeMonitorService extends Service {
         OplusProtocolHelper.Telemetry t = OplusProtocolHelper.parse(this, d);
 
         long now = System.currentTimeMillis();
+        int scrOn = isScreenInteractive() ? 1 : 0;
         store.recordSample(now, t.signedCurrentA, t.powerW, t.displayBattV, t.usbVSample,
                 t.tempC, t.soc, t.charging, t.protocolLabel, t.activeProfileTag, t.usbPSample, t.cellVSample,
-                t.pluggedOnline, t.statusFull);
+                t.pluggedOnline, t.statusFull, scrOn);
         lastSampleWrittenMs = now;
 
         boolean fullPlugged = t.statusFull && t.pluggedOnline;

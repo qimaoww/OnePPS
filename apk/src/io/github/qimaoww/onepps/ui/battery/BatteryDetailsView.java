@@ -18,8 +18,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
+import io.github.qimaoww.onepps.core.SystemBatteryStats;
 import io.github.qimaoww.onepps.data.ChargeArchiveStore;
 import io.github.qimaoww.onepps.ui.theme.MotionFx;
 import io.github.qimaoww.onepps.ui.theme.ThemePalette;
@@ -49,6 +51,7 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final BatteryHardwareSection hardwareSection;
     private final BatteryCurvePanel curvePanel;
+    private final BatteryUsageCard usageCard;
     private final BatteryArchivePanel archivePanel;
     private ValueAnimator streamAnim;
 
@@ -59,9 +62,13 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
 
     private Map<String, String> lastStatus;
     private boolean lastDisconnected = false;
+    private SystemBatteryStats.Snapshot sysBatteryStats;
 
     private TextView tempStatsMeta;
     private BatteryTempCanvas tempCanvas;
+    private TextView tempMinText;
+    private TextView tempAvgText;
+    private TextView tempPeakText;
     private int lastScrubIndex = -1;
 
     public BatteryDetailsView(Activity ctx, ThemePalette pal, boolean wide, Host host) {
@@ -71,8 +78,10 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         this.wide = wide;
         this.host = host;
         this.store = ChargeArchiveStore.get(ctx);
+        this.sysBatteryStats = SystemBatteryStats.getCached();
         this.hardwareSection = new BatteryHardwareSection(ctx);
         this.curvePanel = new BatteryCurvePanel(ctx, pal, store, hardwareSection, this::syncScrub);
+        this.usageCard = new BatteryUsageCard(ctx, pal);
         this.archivePanel = new BatteryArchivePanel(ctx, pal, store, new ArchiveCallback(this));
         buildLayout();
         refreshArchiveAndCurves();
@@ -84,12 +93,21 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         this.activeVisible = visible;
         if (visible) {
             store.addListener(this);
+            sysBatteryStats = SystemBatteryStats.getCached();
             refreshArchiveAndCurves();
             hardwareSection.render(lastStatus);
             startStreamAnimation();
+            SystemBatteryStats.fetchAsync(ctx, false, this::onSysBatteryStatsUpdated);
         } else {
             store.removeListener(this);
             stopStreamAnimation();
+        }
+    }
+
+    private void onSysBatteryStatsUpdated(SystemBatteryStats.Snapshot snapshot) {
+        this.sysBatteryStats = snapshot;
+        if (activeVisible) {
+            refreshArchiveAndCurves();
         }
     }
 
@@ -171,6 +189,7 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout mainCard = curvePanel.buildCard();
+        LinearLayout usageView = usageCard.buildCard();
         LinearLayout tempCard = buildTempCard();
         LinearLayout archCard = archivePanel.buildCard();
 
@@ -184,11 +203,9 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
 
             LinearLayout rightCol = new LinearLayout(ctx);
             rightCol.setOrientation(LinearLayout.VERTICAL);
-            rightCol.addView(tempCard);
-            LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            arLp.topMargin = UiKit.dp(ctx, 14);
-            rightCol.addView(archCard, arLp);
+            rightCol.addView(usageView);
+            addWithTopMargin(rightCol, tempCard, 14);
+            addWithTopMargin(rightCol, archCard, 14);
 
             LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 52f);
             lLp.rightMargin = UiKit.dp(ctx, 9);
@@ -201,6 +218,7 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
         } else {
             content.addView(mainCard, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            addWithTopMargin(content, usageView, 12);
             addWithTopMargin(content, tempCard, 12);
             addWithTopMargin(content, archCard, 12);
         }
@@ -252,7 +270,74 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
                 ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(ctx, 124));
         tcLp.topMargin = UiKit.dp(ctx, 10);
         card.addView(tempCanvas, tcLp);
+
+        card.addView(UiKit.buildHairline(ctx, pal, 8, 8));
+        LinearLayout sumRow = new LinearLayout(ctx);
+        sumRow.setOrientation(LinearLayout.HORIZONTAL);
+        sumRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        int amberText = pal.dark ? Color.parseColor("#FBBF24") : Color.parseColor("#B45309");
+        tempMinText = buildTempSummaryCell("最低 —", pal.muted, Gravity.START | Gravity.CENTER_VERTICAL);
+        tempAvgText = buildTempSummaryCell("均温 —", pal.ink, Gravity.CENTER);
+        tempPeakText = buildTempSummaryCell("峰值 —", amberText, Gravity.END | Gravity.CENTER_VERTICAL);
+        sumRow.addView(tempMinText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sumRow.addView(buildSmallVDiv());
+        sumRow.addView(tempAvgText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sumRow.addView(buildSmallVDiv());
+        sumRow.addView(tempPeakText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(sumRow);
         return card;
+    }
+
+    private TextView buildTempSummaryCell(String text, int color, int gravity) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextColor(color);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setFontFeatureSettings("tnum");
+        tv.setGravity(gravity);
+        tv.setSingleLine(true);
+        return tv;
+    }
+
+    private View buildSmallVDiv() {
+        View d = new View(ctx);
+        d.setBackgroundColor(pal.line);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                Math.max(1, UiKit.dp(ctx, 1)), UiKit.dp(ctx, 11));
+        lp.leftMargin = UiKit.dp(ctx, 6);
+        lp.rightMargin = UiKit.dp(ctx, 6);
+        d.setLayoutParams(lp);
+        return d;
+    }
+
+    private void renderTempSummary(ChargeArchiveStore.SessionMeta m, List<ChargeArchiveStore.Sample> pts) {
+        if (tempMinText == null) return;
+        double minT = (m != null && !Double.isNaN(m.minTemp) && m.minTemp > 0) ? m.minTemp : Double.NaN;
+        double avgT = (m != null && !Double.isNaN(m.avgTemp) && m.avgTemp > 0) ? m.avgTemp : Double.NaN;
+        double maxT = (m != null && !Double.isNaN(m.peakTemp) && m.peakTemp > 0) ? m.peakTemp : Double.NaN;
+        if ((Double.isNaN(minT) || Double.isNaN(maxT) || Double.isNaN(avgT)) && pts != null && !pts.isEmpty()) {
+            double lo = Double.POSITIVE_INFINITY, hi = Double.NEGATIVE_INFINITY, sum = 0.0;
+            int cnt = 0;
+            for (int i = 0; i < pts.size(); i++) {
+                double t = pts.get(i).temp;
+                if (!Double.isNaN(t) && t > 0) {
+                    if (t < lo) lo = t;
+                    if (t > hi) hi = t;
+                    sum += t;
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                if (Double.isNaN(minT)) minT = lo;
+                if (Double.isNaN(maxT)) maxT = hi;
+                if (Double.isNaN(avgT)) avgT = sum / cnt;
+            }
+        }
+        tempMinText.setText(!Double.isNaN(minT) ? String.format(Locale.US, "最低 %.1f°C", minT) : "最低 —");
+        tempAvgText.setText(!Double.isNaN(avgT) ? String.format(Locale.US, "均温 %.1f°C", avgT) : "均温 —");
+        tempPeakText.setText(!Double.isNaN(maxT) ? String.format(Locale.US, "峰值 %.1f°C", maxT) : "峰值 —");
     }
 
     private void refreshArchiveAndCurves() {
@@ -309,11 +394,18 @@ public final class BatteryDetailsView extends FrameLayout implements ChargeArchi
 
         boolean chargingCycle = activeMeta != null ? activeMeta.chargingSession : viewingChargeLive;
         boolean liveActivelySampling = isLive && (chargingCycle ? store.isLastSampleCharging() : !store.isDischargeCyclePaused());
+        boolean fullStandbyLatest = !isLive && chargingCycle && store.isFullPluggedStandby()
+                && !chgArchives.isEmpty() && activeMeta != null && chgArchives.get(0).id == activeMeta.id;
         String tempMeta = curvePanel.render(activeMeta, pts, lastStatus, isLive, chargingCycle, liveActivelySampling);
+        usageCard.render(activeMeta, pts, lastStatus, sysBatteryStats, isLive, chargingCycle, fullStandbyLatest);
         if (tempStatsMeta != null) tempStatsMeta.setText(tempMeta);
         if (tempCanvas != null) tempCanvas.setData(pts, chargingCycle);
+        renderTempSummary(activeMeta, pts);
         syncScrub(-1);
-        archivePanel.renderList(tabArchives, archiveTabCharging, selectedArchiveId);
+        archivePanel.renderList(tabArchives, archiveTabCharging, selectedArchiveId, sysBatteryStats);
+        if (activeVisible && isLive && !chargingCycle) {
+            SystemBatteryStats.fetchAsync(ctx, false, this::onSysBatteryStatsUpdated);
+        }
     }
 
     private void syncScrub(int scrubIndex) {

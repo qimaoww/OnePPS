@@ -63,6 +63,8 @@ public final class BatteryCurveCanvas extends View {
     private final Paint scrubLine = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint scrubFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint scrubRing = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint ribbonPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final android.graphics.RectF ribbonRect = new android.graphics.RectF();
 
     private final Path mainPath = new Path();
     private final Path areaPath = new Path();
@@ -182,6 +184,8 @@ public final class BatteryCurveCanvas extends View {
 
         scrubRing.setStyle(Paint.Style.STROKE);
         scrubRing.setStrokeWidth(d * 2.1f);
+
+        ribbonPaint.setStyle(Paint.Style.FILL);
     }
 
     public List<ChargeArchiveStore.Sample> getViewSamples() {
@@ -237,8 +241,13 @@ public final class BatteryCurveCanvas extends View {
         double cellLo = Double.POSITIVE_INFINITY, cellHi = Double.NEGATIVE_INFINITY;
         double tLo = Double.POSITIVE_INFINITY, tHi = Double.NEGATIVE_INFINITY;
 
-        for (ChargeArchiveStore.Sample s : viewSamples) {
-            if (!Double.isNaN(s.usbV) && s.usbV > 3.5) usbMode = true;
+        if (chargingCycle) {
+            for (ChargeArchiveStore.Sample s : viewSamples) {
+                if (!Double.isNaN(s.usbV) && s.usbV > 3.5) {
+                    usbMode = true;
+                    break;
+                }
+            }
         }
         for (ChargeArchiveStore.Sample s : viewSamples) {
             if (!Double.isNaN(s.power)) { if (s.power > pHi) pHi = s.power; pN++; }
@@ -300,7 +309,8 @@ public final class BatteryCurveCanvas extends View {
         float plotL = d * 38f;
         float plotR = dual ? (w - d * 38f) : (w - d * 8f);
         float plotT = d * 10f;
-        float plotB = h - d * 18f;
+        boolean hasScreenRibbon = hasKnownScreenData();
+        float plotB = h - d * (hasScreenRibbon ? 23f : 18f);
         float plotW = Math.max(d * 30f, plotR - plotL);
         float plotH = Math.max(d * 24f, plotB - plotT);
         lastPlotL = plotL;
@@ -318,14 +328,16 @@ public final class BatteryCurveCanvas extends View {
 
         int n = viewSamples.size();
         if (n == 0) return;
-        int denom = Math.max(1, n - 1);
+        long startTs = viewSamples.get(0).ts;
+        long spanMs = Math.max(0L, viewSamples.get(n - 1).ts - startTs);
 
         if (ovCap) {
             List<Pt> pts = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 ChargeArchiveStore.Sample s = viewSamples.get(i);
                 if (s.soc >= 0) {
-                    float x = n == 1 ? plotR : (plotL + (i / (float) denom) * plotW);
+                    float x = (n == 1 || spanMs <= 0L) ? plotR
+                            : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
                     pts.add(new Pt(x, mapY(s.soc, 0.0, 100.0, plotT, plotH)));
                 }
             }
@@ -337,7 +349,8 @@ public final class BatteryCurveCanvas extends View {
                 ChargeArchiveStore.Sample s = viewSamples.get(i);
                 double cv = (!Double.isNaN(s.cellV) && s.cellV > 2.0) ? s.cellV : s.vbat;
                 if (!Double.isNaN(cv)) {
-                    float x = n == 1 ? plotR : (plotL + (i / (float) denom) * plotW);
+                    float x = (n == 1 || spanMs <= 0L) ? plotR
+                            : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
                     pts.add(new Pt(x, mapY(cv, ovVMin, ovVMax, plotT, plotH)));
                 }
             }
@@ -348,7 +361,8 @@ public final class BatteryCurveCanvas extends View {
             for (int i = 0; i < n; i++) {
                 ChargeArchiveStore.Sample s = viewSamples.get(i);
                 if (!Double.isNaN(s.temp)) {
-                    float x = n == 1 ? plotR : (plotL + (i / (float) denom) * plotW);
+                    float x = (n == 1 || spanMs <= 0L) ? plotR
+                            : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
                     pts.add(new Pt(x, mapY(s.temp, ovTMin, ovTMax, plotT, plotH)));
                 }
             }
@@ -364,7 +378,8 @@ public final class BatteryCurveCanvas extends View {
             List<Pt> cPts = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 ChargeArchiveStore.Sample s = viewSamples.get(i);
-                float x = n == 1 ? plotR : (plotL + (i / (float) denom) * plotW);
+                float x = (n == 1 || spanMs <= 0L) ? plotR
+                        : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
                 if (!Double.isNaN(s.power)) pPts.add(new Pt(x, mapY(s.power, pMin, pMax, plotT, plotH)));
                 if (!Double.isNaN(s.current)) cPts.add(new Pt(x, mapY(s.current, cMin, cMax, plotT, plotH)));
             }
@@ -400,7 +415,8 @@ public final class BatteryCurveCanvas extends View {
 
             if (scrubIdx >= 0 && scrubIdx < n) {
                 ChargeArchiveStore.Sample s = viewSamples.get(scrubIdx);
-                float sx = n == 1 ? plotR : (plotL + (scrubIdx / (float) denom) * plotW);
+                float sx = (n == 1 || spanMs <= 0L) ? plotR
+                        : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
                 canvas.drawLine(sx, plotT, sx, plotB, scrubLine);
                 if (!Double.isNaN(s.power)) drawScrubDot(canvas, sx, mapY(s.power, pMin, pMax, plotT, plotH), pCol);
                 if (!Double.isNaN(s.current)) drawScrubDot(canvas, sx, mapY(s.current, cMin, cMax, plotT, plotH), cCol);
@@ -423,7 +439,8 @@ public final class BatteryCurveCanvas extends View {
             List<Pt> sec = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 ChargeArchiveStore.Sample s = viewSamples.get(i);
-                float x = n == 1 ? plotR : (plotL + (i / (float) denom) * plotW);
+                float x = (n == 1 || spanMs <= 0L) ? plotR
+                        : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
                 double v = drawMode == MODE_POWER ? s.power
                         : (drawMode == MODE_CURRENT ? s.current
                         : (usbMode ? ((!Double.isNaN(s.usbV) && s.usbV > 3.5) ? s.usbV : s.vbat) : s.vbat));
@@ -457,14 +474,20 @@ public final class BatteryCurveCanvas extends View {
                 double v = drawMode == MODE_POWER ? s.power
                         : (drawMode == MODE_CURRENT ? s.current
                         : (usbMode ? ((!Double.isNaN(s.usbV) && s.usbV > 3.5) ? s.usbV : s.vbat) : s.vbat));
-                float sx = n == 1 ? plotR : (plotL + (scrubIdx / (float) denom) * plotW);
+                float sx = (n == 1 || spanMs <= 0L) ? plotR
+                        : BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW);
                 canvas.drawLine(sx, plotT, sx, plotB, scrubLine);
                 if (!Double.isNaN(v)) drawScrubDot(canvas, sx, mapY(v, lo, hi, plotT, plotH), col);
             }
         }
 
-        float ty = h - d * 3f;
-        long totalMs = BatteryFormatters.computeActiveElapsedMs(viewSamples, n - 1);
+        if (hasScreenRibbon) {
+            drawScreenOnRibbon(canvas, plotL, plotR, plotB + d * 4.5f, d * 3.5f, startTs, spanMs);
+        }
+
+        float ty = h - d * 2.5f;
+        long totalMs = spanMs;
+        boolean clockAxis = !chargingCycle && totalMs >= 30L * 60_000L;
         int tickCount = (n >= 4 && totalMs >= 4000L) ? 5 : 2;
         for (int ti = 0; ti < tickCount; ti++) {
             float frac = ti / (float) Math.max(1, tickCount - 1);
@@ -472,8 +495,55 @@ public final class BatteryCurveCanvas extends View {
             if (ti == 0) timePaint.setTextAlign(Paint.Align.LEFT);
             else if (ti == tickCount - 1) timePaint.setTextAlign(Paint.Align.RIGHT);
             else timePaint.setTextAlign(Paint.Align.CENTER);
-            String lbl = ti == 0 ? "0" : (n < 2 ? "实时" : BatteryFormatters.formatElapsedCompact(Math.round(totalMs * frac)));
+            String lbl;
+            if (n < 2) {
+                lbl = ti == 0 ? "0" : "实时";
+            } else if (clockAxis) {
+                lbl = BatteryFormatters.formatClockHm(startTs + Math.round(totalMs * frac));
+            } else {
+                lbl = ti == 0 ? "0" : BatteryFormatters.formatElapsedCompact(Math.round(totalMs * frac));
+            }
             canvas.drawText(lbl, tx, ty, timePaint);
+        }
+    }
+
+    private boolean hasKnownScreenData() {
+        for (int i = 0; i < viewSamples.size(); i++) {
+            if (viewSamples.get(i).screenOn >= 0) return true;
+        }
+        return false;
+    }
+
+    private void drawScreenOnRibbon(Canvas canvas, float plotL, float plotR, float top, float height,
+                                    long startTs, long spanMs) {
+        int n = viewSamples.size();
+        if (n < 2 || spanMs <= 0L) return;
+        float r = height * 0.5f;
+        ribbonPaint.setColor(Color.parseColor("#26FFFFFF"));
+        ribbonRect.set(plotL, top, plotR, top + height);
+        canvas.drawRoundRect(ribbonRect, r, r, ribbonPaint);
+
+        float plotW = Math.max(1f, plotR - plotL);
+        ribbonPaint.setColor(Color.parseColor("#D878F0FF"));
+        long segStartTs = -1L;
+        for (int i = 0; i < n; i++) {
+            ChargeArchiveStore.Sample s = viewSamples.get(i);
+            boolean on = s.screenOn == 1;
+            if (on && segStartTs < 0L) {
+                segStartTs = s.ts;
+            } else if (!on && segStartTs >= 0L) {
+                float x1 = BatteryFormatters.mapTimeX(segStartTs, startTs, spanMs, plotL, plotW);
+                float x2 = Math.max(x1 + height, BatteryFormatters.mapTimeX(s.ts, startTs, spanMs, plotL, plotW));
+                ribbonRect.set(x1, top, Math.min(plotR, x2), top + height);
+                canvas.drawRoundRect(ribbonRect, r, r, ribbonPaint);
+                segStartTs = -1L;
+            }
+        }
+        if (segStartTs >= 0L) {
+            float x1 = BatteryFormatters.mapTimeX(segStartTs, startTs, spanMs, plotL, plotW);
+            float x2 = Math.max(x1 + height, plotR);
+            ribbonRect.set(x1, top, Math.min(plotR, x2), top + height);
+            canvas.drawRoundRect(ribbonRect, r, r, ribbonPaint);
         }
     }
 
@@ -566,7 +636,11 @@ public final class BatteryCurveCanvas extends View {
         if (n == 0) return;
         float span = Math.max(1f, lastPlotR - lastPlotL);
         float frac = Math.max(0f, Math.min(1f, (x - lastPlotL) / span));
-        int idx = Math.min(n - 1, Math.round(frac * (n - 1)));
+        long startTs = viewSamples.get(0).ts;
+        long spanMs = Math.max(0L, viewSamples.get(n - 1).ts - startTs);
+        int idx = spanMs > 0L
+                ? BatteryFormatters.findNearestByTime(viewSamples, startTs + Math.round(frac * spanMs))
+                : Math.min(n - 1, Math.round(frac * (n - 1)));
         if (idx != scrubIdx && scrubListener != null) scrubListener.onScrubChanged(idx);
     }
 

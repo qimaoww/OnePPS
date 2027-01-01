@@ -47,14 +47,21 @@ public final class ChargeArchiveStore {
         public final boolean charging;
         public final double usbPower; // W (NaN when offline)
         public final double cellV;    // single-cell V (NaN if unknown)
+        public final int screenOn;    // 1=screen on, 0=screen off, -1=unknown
 
         public Sample(long ts, double current, double power, double vbat, double usbV,
                       double temp, int soc, boolean charging) {
-            this(ts, current, power, vbat, usbV, temp, soc, charging, Double.NaN, Double.NaN);
+            this(ts, current, power, vbat, usbV, temp, soc, charging, Double.NaN, Double.NaN, -1);
         }
 
         public Sample(long ts, double current, double power, double vbat, double usbV,
                       double temp, int soc, boolean charging, double usbPower, double cellV) {
+            this(ts, current, power, vbat, usbV, temp, soc, charging, usbPower, cellV, -1);
+        }
+
+        public Sample(long ts, double current, double power, double vbat, double usbV,
+                      double temp, int soc, boolean charging, double usbPower, double cellV,
+                      int screenOn) {
             this.ts = ts;
             this.current = current;
             this.power = power;
@@ -65,6 +72,7 @@ public final class ChargeArchiveStore {
             this.charging = charging;
             this.usbPower = usbPower;
             this.cellV = cellV;
+            this.screenOn = (screenOn == 0 || screenOn == 1) ? screenOn : -1;
         }
     }
 
@@ -90,6 +98,17 @@ public final class ChargeArchiveStore {
         public final String protocol;
         public final String profile;
         public final boolean chargingSession;
+        public final double minTemp;
+        public final double avgChargeEfficiency;
+        public final long highPowerChargeMs;
+        public final long screenOnMs;
+        public final long screenOffMs;
+        public final long deepSleepMs;
+        public final int screenOnCount;
+        public final double screenOnWh;
+        public final double screenOffWh;
+        public final int screenOnSocDrop;
+        public final int screenOffSocDrop;
 
         public SessionMeta(long id, long startTs, long endTs, int startSoc, int endSoc,
                            double peakPower, double avgPower, double peakCurrent, double avgCurrent,
@@ -97,6 +116,23 @@ public final class ChargeArchiveStore {
                            double maxUsbV, double peakUsbPower, double whAdded, double latestCellV,
                            long activeDurationMs, int sampleCount,
                            String protocol, String profile, boolean chargingSession) {
+            this(id, startTs, endTs, startSoc, endSoc,
+                    peakPower, avgPower, peakCurrent, avgCurrent,
+                    peakTemp, avgTemp, startTemp, Double.NaN, Double.NaN, 0L,
+                    maxUsbV, peakUsbPower, whAdded, latestCellV,
+                    activeDurationMs, sampleCount, protocol, profile, chargingSession,
+                    0L, 0L, 0L, 0, 0.0, 0.0, 0, 0);
+        }
+
+        public SessionMeta(long id, long startTs, long endTs, int startSoc, int endSoc,
+                           double peakPower, double avgPower, double peakCurrent, double avgCurrent,
+                           double peakTemp, double avgTemp, double startTemp,
+                           double minTemp, double avgChargeEfficiency, long highPowerChargeMs,
+                           double maxUsbV, double peakUsbPower, double whAdded, double latestCellV,
+                           long activeDurationMs, int sampleCount,
+                           String protocol, String profile, boolean chargingSession,
+                           long screenOnMs, long screenOffMs, long deepSleepMs, int screenOnCount,
+                           double screenOnWh, double screenOffWh, int screenOnSocDrop, int screenOffSocDrop) {
             this.id = id;
             this.startTs = startTs;
             this.endTs = endTs;
@@ -109,6 +145,9 @@ public final class ChargeArchiveStore {
             this.peakTemp = peakTemp;
             this.avgTemp = avgTemp;
             this.startTemp = startTemp;
+            this.minTemp = minTemp;
+            this.avgChargeEfficiency = avgChargeEfficiency;
+            this.highPowerChargeMs = Math.max(0L, highPowerChargeMs);
             this.maxUsbV = maxUsbV;
             this.peakUsbPower = peakUsbPower;
             this.whAdded = whAdded;
@@ -118,11 +157,20 @@ public final class ChargeArchiveStore {
             this.protocol = protocol != null ? protocol : "";
             this.profile = profile != null ? profile : "";
             this.chargingSession = chargingSession;
+            this.screenOnMs = Math.max(0L, screenOnMs);
+            this.screenOffMs = Math.max(0L, screenOffMs);
+            this.deepSleepMs = Math.min(this.screenOffMs, Math.max(0L, deepSleepMs));
+            this.screenOnCount = Math.max(0, screenOnCount);
+            this.screenOnWh = Math.max(0.0, Double.isNaN(screenOnWh) ? 0.0 : screenOnWh);
+            this.screenOffWh = Math.max(0.0, Double.isNaN(screenOffWh) ? 0.0 : screenOffWh);
+            this.screenOnSocDrop = Math.max(0, screenOnSocDrop);
+            this.screenOffSocDrop = Math.max(0, screenOffSocDrop);
         }
 
         public long effectiveDurationMs() {
             long wall = Math.max(0L, endTs - startTs);
-            return Math.max(activeDurationMs, wall);
+            long scrTot = screenOnMs + screenOffMs;
+            return Math.max(Math.max(activeDurationMs, wall), scrTot);
         }
 
         JSONObject toJson() throws Exception {
@@ -139,6 +187,9 @@ public final class ChargeArchiveStore {
             o.put("peakTemp", safeNum(peakTemp));
             o.put("avgTemp", safeNum(avgTemp));
             o.put("startTemp", safeNum(startTemp));
+            if (!Double.isNaN(minTemp)) o.put("minTemp", safeNum(minTemp));
+            if (!Double.isNaN(avgChargeEfficiency)) o.put("avgChgEff", safeNum(avgChargeEfficiency));
+            o.put("highPowerChgMs", highPowerChargeMs);
             o.put("maxUsbV", safeNum(maxUsbV));
             o.put("peakUsbPower", safeNum(peakUsbPower));
             o.put("whAdded", safeNum(whAdded));
@@ -148,6 +199,14 @@ public final class ChargeArchiveStore {
             o.put("protocol", protocol);
             o.put("profile", profile);
             o.put("chargingSession", chargingSession);
+            o.put("screenOnMs", screenOnMs);
+            o.put("screenOffMs", screenOffMs);
+            o.put("deepSleepMs", deepSleepMs);
+            o.put("screenOnCount", screenOnCount);
+            o.put("screenOnWh", safeNum(screenOnWh));
+            o.put("screenOffWh", safeNum(screenOffWh));
+            o.put("screenOnSocDrop", screenOnSocDrop);
+            o.put("screenOffSocDrop", screenOffSocDrop);
             return o;
         }
 
@@ -160,6 +219,9 @@ public final class ChargeArchiveStore {
             long endTs = o.optLong("endTs", 0L);
             double avgT = o.has("avgTemp") ? o.optDouble("avgTemp", Double.NaN) : Double.NaN;
             double stT = o.has("startTemp") ? o.optDouble("startTemp", Double.NaN) : Double.NaN;
+            double minT = o.has("minTemp") ? o.optDouble("minTemp", Double.NaN) : Double.NaN;
+            double chgEff = o.has("avgChgEff") ? o.optDouble("avgChgEff", Double.NaN) : Double.NaN;
+            long hiPwrMs = o.optLong("highPowerChgMs", 0L);
             double pUsb = o.has("peakUsbPower") ? o.optDouble("peakUsbPower", Double.NaN) : Double.NaN;
             double wh = o.optDouble("whAdded", 0.0);
             double cellV = o.has("latestCellV") ? o.optDouble("latestCellV", Double.NaN) : Double.NaN;
@@ -174,14 +236,22 @@ public final class ChargeArchiveStore {
                     o.optDouble("peakCurrent", 0.0),
                     o.optDouble("avgCurrent", 0.0),
                     o.optDouble("peakTemp", 0.0),
-                    avgT, stT,
+                    avgT, stT, minT, chgEff, hiPwrMs,
                     o.optDouble("maxUsbV", 0.0),
                     pUsb, wh, cellV,
                     actDur,
                     o.optInt("sampleCount", 0),
                     o.optString("protocol", ""),
                     o.optString("profile", ""),
-                    o.optBoolean("chargingSession", true)
+                    o.optBoolean("chargingSession", true),
+                    o.optLong("screenOnMs", 0L),
+                    o.optLong("screenOffMs", 0L),
+                    o.optLong("deepSleepMs", 0L),
+                    o.optInt("screenOnCount", 0),
+                    o.optDouble("screenOnWh", 0.0),
+                    o.optDouble("screenOffWh", 0.0),
+                    o.optInt("screenOnSocDrop", 0),
+                    o.optInt("screenOffSocDrop", 0)
             );
         }
     }
@@ -222,6 +292,9 @@ public final class ChargeArchiveStore {
     private boolean lastSampleCharging = false;
     private boolean fullPluggedStandby = false;
     private int unplugDebounceCount = 0;
+    private final ScreenUsageTracker chargeTracker = new ScreenUsageTracker();
+    private final ScreenUsageTracker dischargeTracker = new ScreenUsageTracker();
+    private long lastDischargeMetaSaveMs = 0L;
 
     private ChargeArchiveStore(Context ctx) {
         this(ctx, new File(ctx.getFilesDir(), "charge_archives"), DEFAULT_MAX_ARCHIVES);
@@ -302,8 +375,46 @@ public final class ChargeArchiveStore {
     public void recordSample(long ts, double current, double power, double vbat, double usbV,
                              double temp, int soc, boolean charging, String protocol, String profile,
                              double usbPower, double cellV, boolean pluggedOnline, boolean statusFull) {
+        recordSample(ts, current, power, vbat, usbV, temp, soc, charging, protocol, profile,
+                usbPower, cellV, pluggedOnline, statusFull, resolveScreenInteractive());
+    }
+
+    public void onScreenStateChanged(boolean screenOn) {
+        long now = System.currentTimeMillis();
+        boolean changed = false;
+        synchronized (this) {
+            if (lastSampleCharging && !fullPluggedStandby && !liveChargePoints.isEmpty()) {
+                chargeTracker.onScreenTransition(now, screenOn, false);
+                saveLiveChargeMetaIfDirtyLocked();
+                changed = true;
+            } else if (!lastSampleCharging && !liveDischargePoints.isEmpty()) {
+                dischargeTracker.onScreenTransition(now, screenOn, true);
+                saveLiveDischargeMetaLocked(true);
+                changed = true;
+            }
+        }
+        if (changed) notifyListeners();
+    }
+
+    private int resolveScreenInteractive() {
+        if (appCtx == null) return -1;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            return pm != null ? (pm.isInteractive() ? 1 : 0) : -1;
+        } catch (Exception ignored) {
+            return -1;
+        }
+    }
+
+    public void recordSample(long ts, double current, double power, double vbat, double usbV,
+                             double temp, int soc, boolean charging, String protocol, String profile,
+                             double usbPower, double cellV, boolean pluggedOnline, boolean statusFull,
+                             int screenOn) {
         if (Double.isNaN(current) && Double.isNaN(power) && Double.isNaN(vbat) && Double.isNaN(usbV)) {
             return;
+        }
+        if (screenOn < 0) {
+            screenOn = resolveScreenInteractive();
         }
         boolean changed = false;
         synchronized (this) {
@@ -324,11 +435,13 @@ public final class ChargeArchiveStore {
                     }
                 }
 
-                Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, true, usbPower, cellV);
+                Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, true, usbPower, cellV, screenOn);
                 // Reject physically impossible single-sample glitch (e.g. stale cached broadcast jump)
                 if (isImpossibleGlitch(lastChg, next)) {
                     return;
                 }
+
+                chargeTracker.onSample(ts, screenOn, power, soc, false);
 
                 if (soc >= 0 && soc > liveChargeMaxSoc) {
                     liveChargeMaxSoc = soc;
@@ -375,7 +488,7 @@ public final class ChargeArchiveStore {
                     if (finalSoc >= 99 && tail.soc < finalSoc) {
                         long endTs = Math.max(ts, tail.ts);
                         liveChargePoints.add(new Sample(
-                                endTs, 0.0, 0.0, vbat, usbV, temp, finalSoc, true, usbPower, cellV));
+                                endTs, 0.0, 0.0, vbat, usbV, temp, finalSoc, true, usbPower, cellV, screenOn));
                     }
                     finalizeLiveChargeLocked(false);
                     changed = true;
@@ -431,14 +544,17 @@ public final class ChargeArchiveStore {
                         return;
                     }
                 }
-                Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, false, usbPower, cellV);
+                Sample next = new Sample(ts, current, power, vbat, usbV, temp, soc, false, usbPower, cellV, screenOn);
                 if (isImpossibleGlitch(lastDis, next)) {
                     return;
                 }
+                dischargeTracker.onSample(ts, screenOn, power, soc, true);
                 if (lastDis != null && ts >= lastDis.ts && ts - lastDis.ts < DEDUP_MERGE_MS) {
                     liveDischargePoints.set(liveDischargePoints.size() - 1, next);
                     if (soc >= 0 && soc != lastDis.soc) {
                         appendLiveDischargeLocked(next);
+                    } else {
+                        saveLiveDischargeMetaLocked(false);
                     }
                 } else {
                     liveDischargePoints.add(next);
@@ -503,7 +619,7 @@ public final class ChargeArchiveStore {
 
     public synchronized SessionMeta getLiveChargeSummary() {
         if (liveChargePoints.isEmpty()) return null;
-        return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
+        return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true, chargeTracker);
     }
 
     public synchronized List<Sample> getLiveDischargeSamples() {
@@ -512,7 +628,7 @@ public final class ChargeArchiveStore {
 
     public synchronized SessionMeta getLiveDischargeSummary() {
         if (liveDischargePoints.isEmpty()) return null;
-        return buildMeta(liveDischargePoints, "", "", false);
+        return buildMeta(liveDischargePoints, "", "", false, dischargeTracker);
     }
 
     // Active live cycle (follows current physical state: charging -> charge cycle, discharging -> discharge cycle)
@@ -525,18 +641,18 @@ public final class ChargeArchiveStore {
 
     public synchronized SessionMeta getLiveSummary() {
         if (lastSampleCharging) {
-            if (!liveChargePoints.isEmpty()) return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
-            if (!liveDischargePoints.isEmpty()) return buildMeta(liveDischargePoints, "", "", false);
+            if (!liveChargePoints.isEmpty()) return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true, chargeTracker);
+            if (!liveDischargePoints.isEmpty()) return buildMeta(liveDischargePoints, "", "", false, dischargeTracker);
             return null;
         }
-        if (!liveDischargePoints.isEmpty()) return buildMeta(liveDischargePoints, "", "", false);
-        if (!liveChargePoints.isEmpty()) return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
+        if (!liveDischargePoints.isEmpty()) return buildMeta(liveDischargePoints, "", "", false, dischargeTracker);
+        if (!liveChargePoints.isEmpty()) return buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true, chargeTracker);
         return null;
     }
 
     public synchronized SessionMeta archiveLiveChargeNow() {
         if (liveChargePoints.size() < 2) return null;
-        SessionMeta meta = buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true);
+        SessionMeta meta = buildMeta(liveChargePoints, liveChargeProtocol, liveChargeProfile, true, chargeTracker);
         writeArchiveLocked(meta, new ArrayList<>(liveChargePoints));
         notifyListeners();
         return meta;
@@ -544,7 +660,7 @@ public final class ChargeArchiveStore {
 
     public synchronized SessionMeta archiveLiveDischargeNow() {
         if (liveDischargePoints.size() < 2) return null;
-        SessionMeta meta = buildMeta(liveDischargePoints, "", "", false);
+        SessionMeta meta = buildMeta(liveDischargePoints, "", "", false, dischargeTracker);
         writeArchiveLocked(meta, new ArrayList<>(liveDischargePoints));
         notifyListeners();
         return meta;
@@ -646,7 +762,7 @@ public final class ChargeArchiveStore {
         boolean reached90 = !brief && liveChargeMaxSoc >= CYCLE_COMPLETE_SOC;
         if (!brief) {
             List<Sample> slice = new ArrayList<>(liveChargePoints);
-            SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true);
+            SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true, chargeTracker);
             writeArchiveLocked(meta, slice);
         }
         resetLiveChargeLocked();
@@ -666,7 +782,7 @@ public final class ChargeArchiveStore {
     private void autoArchiveLiveDischargeIfQualifiedLocked() {
         if (liveDischargePoints.size() < AUTO_ARCHIVE_MIN_SAMPLES) return;
         List<Sample> slice = new ArrayList<>(liveDischargePoints);
-        SessionMeta meta = buildMeta(slice, "", "", false);
+        SessionMeta meta = buildMeta(slice, "", "", false, dischargeTracker);
         if (meta.effectiveDurationMs() < AUTO_ARCHIVE_MIN_SPAN_MS && slice.size() < 5) return;
         writeArchiveLocked(meta, slice);
     }
@@ -687,9 +803,12 @@ public final class ChargeArchiveStore {
         SessionMeta finalMeta = (id == meta.id) ? meta : new SessionMeta(
                 id, meta.startTs, meta.endTs, meta.startSoc, meta.endSoc,
                 meta.peakPower, meta.avgPower, meta.peakCurrent, meta.avgCurrent,
-                meta.peakTemp, meta.avgTemp, meta.startTemp,
+                meta.peakTemp, meta.avgTemp, meta.startTemp, meta.minTemp,
+                meta.avgChargeEfficiency, meta.highPowerChargeMs,
                 meta.maxUsbV, meta.peakUsbPower, meta.whAdded, meta.latestCellV,
-                meta.activeDurationMs, meta.sampleCount, meta.protocol, meta.profile, meta.chargingSession);
+                meta.activeDurationMs, meta.sampleCount, meta.protocol, meta.profile, meta.chargingSession,
+                meta.screenOnMs, meta.screenOffMs, meta.deepSleepMs, meta.screenOnCount,
+                meta.screenOnWh, meta.screenOffWh, meta.screenOnSocDrop, meta.screenOffSocDrop);
         writeSamplesFile(sessionFile(finalMeta.id), pts);
         archives.add(0, finalMeta);
         pruneArchivesLocked(getMaxArchives());
@@ -730,6 +849,7 @@ public final class ChargeArchiveStore {
         liveChargeProfile = "";
         liveChargeMaxSoc = -1;
         unplugDebounceCount = 0;
+        chargeTracker.reset();
     }
 
     /**
@@ -761,6 +881,7 @@ public final class ChargeArchiveStore {
 
     private void resetLiveDischargeLocked() {
         liveDischargePoints.clear();
+        dischargeTracker.reset();
     }
 
     private static int findLastValidSoc(List<Sample> pts) {
@@ -791,6 +912,11 @@ public final class ChargeArchiveStore {
     }
 
     public static SessionMeta buildMeta(List<Sample> pts, String protocol, String profile, boolean chargingSession) {
+        return buildMeta(pts, protocol, profile, chargingSession, null);
+    }
+
+    static SessionMeta buildMeta(List<Sample> pts, String protocol, String profile,
+                                 boolean chargingSession, ScreenUsageTracker tracker) {
         // Trim trailing pure-cutoff 0W samples (e.g. after 100% full termination right before Full status)
         int endExclusive = pts.size();
         if (chargingSession && endExclusive > 2) {
@@ -810,16 +936,17 @@ public final class ChargeArchiveStore {
         double peakPower = Double.NaN, sumPower = 0; int cntPower = 0;
         double peakCurPos = Double.NaN, peakCurAbs = -1, peakCurSigned = Double.NaN;
         double sumCur = 0; int cntCur = 0;
-        double peakTemp = Double.NaN, sumTemp = 0, startTemp = Double.NaN; int cntTemp = 0;
+        double peakTemp = Double.NaN, minTemp = Double.NaN, sumTemp = 0, startTemp = Double.NaN; int cntTemp = 0;
+        double sumEff = 0.0; int cntEff = 0;
         double maxUsbV = Double.NaN;
         double peakUsbPower = Double.NaN;
         double latestCellV = Double.NaN;
         double whAdded = 0.0;
         long activeDurationMs = 0L;
+        long highPowerChargeMs = 0L;
         double wPowerArea = 0.0; long wPowerMs = 0L;
         double wCurArea = 0.0; long wCurMs = 0L;
         double wTempArea = 0.0; long wTempMs = 0L;
-        long maxIntegrateGapMs = chargingSession ? 60_000L : 120_000L;
 
         Sample prev = null;
         for (int i = 0; i < endExclusive; i++) {
@@ -847,19 +974,25 @@ public final class ChargeArchiveStore {
             if (!Double.isNaN(s.temp)) {
                 if (Double.isNaN(startTemp)) startTemp = s.temp;
                 if (Double.isNaN(peakTemp) || s.temp > peakTemp) peakTemp = s.temp;
+                if (Double.isNaN(minTemp) || s.temp < minTemp) minTemp = s.temp;
                 sumTemp += s.temp;
                 cntTemp++;
             }
             if (!Double.isNaN(s.usbV) && s.usbV > 3.5 && (Double.isNaN(maxUsbV) || s.usbV > maxUsbV)) {
                 maxUsbV = s.usbV;
             }
-            // Only record peakUsbPower when physically plausible (skip 5V buck-idle trickle when CP bypasses usb/current_now)
+            // Only record peakUsbPower / charge efficiency when physically plausible (skip 5V buck-idle trickle)
             if (!Double.isNaN(s.usbPower) && s.usbPower > 0.1) {
                 boolean plausible = !chargingSession
                         || Double.isNaN(s.power)
                         || (s.power >= 2.0 && s.usbPower >= s.power * 0.75);
                 if (plausible && (Double.isNaN(peakUsbPower) || s.usbPower > peakUsbPower)) {
                     peakUsbPower = s.usbPower;
+                }
+                if (chargingSession && !Double.isNaN(s.power) && s.power >= 3.0
+                        && s.usbPower >= s.power * 1.005 && s.usbPower <= s.power * 1.45) {
+                    sumEff += (s.power / s.usbPower) * 100.0;
+                    cntEff++;
                 }
             }
             if (!Double.isNaN(s.cellV) && s.cellV > 2.0) {
@@ -869,18 +1002,37 @@ public final class ChargeArchiveStore {
             }
             if (prev != null) {
                 long dtMs = s.ts - prev.ts;
-                if (dtMs > 0 && dtMs <= maxIntegrateGapMs) {
+                // Screen-off Doze alarms fire every 3-5 min (up to ~15 min under deep doze),
+                // so discharge idle intervals allow up to 15 min integration while guarding wake spikes.
+                long maxGapMs = chargingSession ? 60_000L
+                        : (prev.screenOn == 1 ? 180_000L : 900_000L);
+                if (dtMs > 0 && dtMs <= maxGapMs) {
                     activeDurationMs += dtMs;
+                    boolean wakeSpike = !chargingSession && (
+                            (prev.screenOn == 0 && s.screenOn == 1)
+                            || (prev.screenOn != 1 && dtMs > 30_000L
+                                    && !Double.isNaN(prev.power) && !Double.isNaN(s.power)
+                                    && s.power > prev.power * 2.5 && s.power > 1.2));
+                    boolean dropSpike = !chargingSession && !wakeSpike
+                            && prev.screenOn != 1 && dtMs > 30_000L
+                            && !Double.isNaN(prev.power) && !Double.isNaN(s.power)
+                            && prev.power > s.power * 2.5 && prev.power > 1.2;
                     if (!Double.isNaN(prev.power) && !Double.isNaN(s.power)) {
                         if (!chargingSession || prev.charging || s.charging) {
-                            double midP = (prev.power + s.power) * 0.5;
+                            double midP = wakeSpike ? prev.power
+                                    : (dropSpike ? s.power : (prev.power + s.power) * 0.5);
                             whAdded += midP * (dtMs / 3_600_000.0);
                             wPowerArea += midP * dtMs;
                             wPowerMs += dtMs;
+                            if (chargingSession && midP >= 20.0) {
+                                highPowerChargeMs += dtMs;
+                            }
                         }
                     }
                     if (!Double.isNaN(prev.current) && !Double.isNaN(s.current)) {
-                        wCurArea += ((prev.current + s.current) * 0.5) * dtMs;
+                        double midI = wakeSpike ? prev.current
+                                : (dropSpike ? s.current : (prev.current + s.current) * 0.5);
+                        wCurArea += midI * dtMs;
                         wCurMs += dtMs;
                     }
                     if (!Double.isNaN(prev.temp) && !Double.isNaN(s.temp)) {
@@ -904,13 +1056,19 @@ public final class ChargeArchiveStore {
         double avgPower = wPowerMs > 0 ? (wPowerArea / wPowerMs) : (cntPower > 0 ? sumPower / cntPower : Double.NaN);
         double avgCur = wCurMs > 0 ? (wCurArea / wCurMs) : (cntCur > 0 ? sumCur / cntCur : Double.NaN);
         double avgTemp = wTempMs > 0 ? (wTempArea / wTempMs) : (cntTemp > 0 ? sumTemp / cntTemp : Double.NaN);
+        double avgEff = cntEff >= 2 ? (sumEff / cntEff) : Double.NaN;
+        ScreenUsageTracker.Totals scrTot = tracker != null
+                ? tracker.mergedWithSamples(pts, !chargingSession)
+                : ScreenUsageTracker.aggregateFromSamples(pts, !chargingSession);
         return new SessionMeta(
                 endTs > 0 ? endTs : System.currentTimeMillis(),
                 startTs, endTs, startSoc, endSoc,
                 peakPower, avgPower, peakCur, avgCur,
-                peakTemp, avgTemp, startTemp,
+                peakTemp, avgTemp, startTemp, minTemp, avgEff, highPowerChargeMs,
                 maxUsbV, peakUsbPower, whAdded, latestCellV,
-                activeDurationMs, endExclusive, protocol, profile, chargingSession
+                activeDurationMs, endExclusive, protocol, profile, chargingSession,
+                scrTot.screenOnMs, scrTot.screenOffMs, scrTot.deepSleepMs, scrTot.screenOnCount,
+                scrTot.screenOnWh, scrTot.screenOffWh, scrTot.screenOnSocDrop, scrTot.screenOffSocDrop
         );
     }
 
@@ -971,7 +1129,7 @@ public final class ChargeArchiveStore {
                 boolean brief = isBriefChargeSession(liveChargePoints);
                 if (!brief) {
                     List<Sample> slice = new ArrayList<>(liveChargePoints);
-                    SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true);
+                    SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true, chargeTracker);
                     writeArchiveLocked(meta, slice);
                     if (liveChargeMaxSoc >= CYCLE_COMPLETE_SOC) {
                         completedChargeTailTs = tail.ts;
@@ -984,6 +1142,7 @@ public final class ChargeArchiveStore {
 
         // 2) Load live discharging cycle (NEVER wiped by time gap — 100->0% full cycle!)
         List<Sample> disLoaded = readSamplesFile(liveDischargeFile);
+        loadLiveDischargeMeta();
         if (!disLoaded.isEmpty()) {
             Sample disTail = disLoaded.get(disLoaded.size() - 1);
             if (completedChargeTailTs > 0 && disTail.ts <= completedChargeTailTs + 5_000L) {
@@ -1052,19 +1211,43 @@ public final class ChargeArchiveStore {
             liveChargeProtocol = o.optString("protocol", "");
             liveChargeProfile = o.optString("profile", "");
             liveChargeMaxSoc = o.optInt("maxChgSoc", -1);
+            chargeTracker.readFromJson(o);
+        } catch (Exception ignored) {}
+    }
+
+    private void loadLiveDischargeMeta() {
+        if (!liveDischargeMetaFile.exists()) return;
+        try {
+            JSONObject o = new JSONObject(readText(liveDischargeMetaFile));
+            dischargeTracker.readFromJson(o);
         } catch (Exception ignored) {}
     }
 
     private void saveLiveChargeMetaIfDirtyLocked() {
+        boolean trackerDirty = chargeTracker.consumeDirty();
         String sig = liveChargeProtocol + "|" + liveChargeProfile + "|" + liveChargeMaxSoc;
-        if (sig.equals(savedChargeMetaSig)) return;
+        if (!trackerDirty && sig.equals(savedChargeMetaSig)) return;
         savedChargeMetaSig = sig;
         try {
             JSONObject o = new JSONObject();
             o.put("protocol", liveChargeProtocol);
             o.put("profile", liveChargeProfile);
             o.put("maxChgSoc", liveChargeMaxSoc);
-            writeTextAtomic(liveChargeMetaFile, o.toString());
+            chargeTracker.writeToJson(o);
+            writeTextFast(liveChargeMetaFile, o.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private void saveLiveDischargeMetaLocked(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && !dischargeTracker.consumeDirty()) return;
+        if (!force && (now - lastDischargeMetaSaveMs) < 15_000L) return;
+        dischargeTracker.markClean();
+        lastDischargeMetaSaveMs = now;
+        try {
+            JSONObject o = new JSONObject();
+            dischargeTracker.writeToJson(o);
+            writeTextFast(liveDischargeMetaFile, o.toString());
         } catch (Exception ignored) {}
     }
 
@@ -1075,6 +1258,7 @@ public final class ChargeArchiveStore {
 
     private void appendLiveDischargeLocked(Sample s) {
         appendSampleLine(liveDischargeFile, s);
+        saveLiveDischargeMetaLocked(false);
     }
 
     private void saveLiveChargeLocked() {
@@ -1085,6 +1269,7 @@ public final class ChargeArchiveStore {
 
     private void saveLiveDischargeLocked() {
         writeSamplesFile(liveDischargeFile, liveDischargePoints, true);
+        saveLiveDischargeMetaLocked(true);
     }
 
     private static List<Sample> readSamplesFile(File f) {
@@ -1106,7 +1291,12 @@ public final class ChargeArchiveStore {
                 boolean chg = p.length > 7 ? "1".equals(p[7]) : (!Double.isNaN(cur) && cur > 0.05);
                 double usbP = p.length > 8 ? parseOpt(p[8]) : Double.NaN;
                 double cellV = p.length > 9 ? parseOpt(p[9]) : Double.NaN;
-                out.add(new Sample(ts, cur, pwr, vb, uv, tmp, soc, chg, usbP, cellV));
+                int scrOn = -1;
+                if (p.length > 10 && !p[10].isEmpty()) {
+                    if ("1".equals(p[10])) scrOn = 1;
+                    else if ("0".equals(p[10])) scrOn = 0;
+                }
+                out.add(new Sample(ts, cur, pwr, vb, uv, tmp, soc, chg, usbP, cellV, scrOn));
             }
         } catch (Exception ignored) {}
         return out;
@@ -1122,7 +1312,8 @@ public final class ChargeArchiveStore {
                 .append(s.soc >= 0 ? s.soc : "").append('\t')
                 .append(s.charging ? '1' : '0').append('\t')
                 .append(fmtOpt(s.usbPower)).append('\t')
-                .append(fmtOpt(s.cellV)).append('\n');
+                .append(fmtOpt(s.cellV)).append('\t')
+                .append(s.screenOn == 1 ? "1" : (s.screenOn == 0 ? "0" : "")).append('\n');
     }
 
     private static void appendSampleLine(File f, Sample s) {

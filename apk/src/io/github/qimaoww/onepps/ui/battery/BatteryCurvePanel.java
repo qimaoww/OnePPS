@@ -39,6 +39,8 @@ public final class BatteryCurvePanel {
 
     private int mode = BatteryCurveCanvas.MODE_POWER;
     private boolean showOverlayCap = false;
+    private boolean userTouchedOverlayCap = false;
+    private Boolean lastRenderedChargingCycle = null;
     private boolean showOverlayVolt = false;
     private boolean showOverlayTemp = false;
 
@@ -369,8 +371,10 @@ public final class BatteryCurvePanel {
 
     private void toggleOverlay(View v, int which) {
         MotionFx.hapticTick(v);
-        if (which == 0) showOverlayCap = !showOverlayCap;
-        else if (which == 1) showOverlayVolt = !showOverlayVolt;
+        if (which == 0) {
+            userTouchedOverlayCap = true;
+            showOverlayCap = !showOverlayCap;
+        } else if (which == 1) showOverlayVolt = !showOverlayVolt;
         else showOverlayTemp = !showOverlayTemp;
         renderOverlayLegends();
         MotionFx.microPopInward(v);
@@ -470,6 +474,11 @@ public final class BatteryCurvePanel {
     public String render(ChargeArchiveStore.SessionMeta m, List<ChargeArchiveStore.Sample> pts,
                          Map<String, String> lastStatus, boolean isLive,
                          boolean chargingCycle, boolean liveActivelySampling) {
+        if (!userTouchedOverlayCap && (lastRenderedChargingCycle == null || lastRenderedChargingCycle != chargingCycle)) {
+            showOverlayCap = !chargingCycle;
+            renderOverlayLegends();
+        }
+        lastRenderedChargingCycle = chargingCycle;
         String tempMeta = renderHeaderAndMetrics(m, pts, lastStatus, isLive, chargingCycle);
         scopeCanvas.setLiveMode(liveActivelySampling);
         scopeCanvas.setOverlays(showOverlayCap, showOverlayVolt, showOverlayTemp);
@@ -681,6 +690,8 @@ public final class BatteryCurvePanel {
         } else {
             sb.append(BatteryFormatters.formatElapsedCompact(activeMs));
         }
+        if (s.screenOn == 1) sb.append(" · 亮屏");
+        else if (s.screenOn == 0) sb.append(" · 息屏");
         if (!Double.isNaN(s.power)) sb.append(" · ").append(BatteryFormatters.fmtWCompact(s.power));
         if (!Double.isNaN(s.current)) sb.append(" · ").append(BatteryFormatters.fmtACompact(s.current));
         if (!Double.isNaN(s.temp)) sb.append(" · ").append(String.format(Locale.US, "%.1f°C", s.temp));

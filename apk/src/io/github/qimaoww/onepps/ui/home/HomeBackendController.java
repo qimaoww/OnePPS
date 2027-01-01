@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import io.github.qimaoww.onepps.core.DiagnosticExporter;
 import io.github.qimaoww.onepps.core.OplusProtocolHelper;
 import io.github.qimaoww.onepps.core.RootShell;
+import io.github.qimaoww.onepps.core.SystemBatteryStats;
 import io.github.qimaoww.onepps.core.UpdateChecker;
 import io.github.qimaoww.onepps.data.ChargeArchiveStore;
 import io.github.qimaoww.onepps.ui.dialog.MainDialogs;
@@ -92,9 +93,14 @@ public final class HomeBackendController {
     private void recordFreshSampleBg(Context appCtx, Map<String, String> data) {
         if (scopeStore == null || data == null || data.isEmpty()) return;
         OplusProtocolHelper.Telemetry t = OplusProtocolHelper.parse(appCtx, data);
+        int scrOn = 1;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) scrOn = pm.isInteractive() ? 1 : 0;
+        } catch (Exception ignored) {}
         scopeStore.recordSample(System.currentTimeMillis(), t.signedCurrentA, t.powerW, t.displayBattV,
                 t.usbVSample, t.tempC, t.soc, t.charging, t.protocolLabel, t.activeProfileTag,
-                t.usbPSample, t.cellVSample, t.pluggedOnline, t.statusFull);
+                t.usbPSample, t.cellVSample, t.pluggedOnline, t.statusFull, scrOn);
     }
 
     private void mergeBattUnlockIfDaemon(Context appCtx, Map<String, String> data, boolean viaDaemon) {
@@ -199,6 +205,7 @@ public final class HomeBackendController {
         dtboPendingTargetLabel = "";
         lastLogs = "";
         battUnlockSuDenied = false;
+        SystemBatteryStats.resetSuDenied();
         host.onChannelResetForSwitch();
 
         final Context appCtx = act.getApplicationContext();
