@@ -254,9 +254,7 @@ final class BatteryArchivePanel {
             }
         } else {
             ChargeArchiveStore.SessionMeta liveDis = store.getLiveDischargeSummary();
-            long appTrackedMs = liveDis != null ? (liveDis.screenOnMs + liveDis.screenOffMs) : 0L;
-            boolean useSysForRow = sysStats != null && sysStats.isValid()
-                    && (appTrackedMs < 60_000L || sysStats.timeOnBatteryMs > appTrackedMs * 1.15);
+            boolean useSysForRow = BatteryFormatters.shouldUseSystemStats(liveDis, sysStats, true);
             String liveSub;
             if (useSysForRow) {
                 StringBuilder sb = new StringBuilder();

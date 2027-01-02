@@ -761,7 +761,8 @@ public final class ChargeArchiveStore {
         boolean brief = isBriefChargeSession(liveChargePoints);
         boolean reached90 = !brief && liveChargeMaxSoc >= CYCLE_COMPLETE_SOC;
         if (!brief) {
-            List<Sample> slice = new ArrayList<>(liveChargePoints);
+            int trimEnd = trimChargingCutoffEnd(liveChargePoints);
+            List<Sample> slice = new ArrayList<>(liveChargePoints.subList(0, trimEnd));
             SessionMeta meta = buildMeta(slice, liveChargeProtocol, liveChargeProfile, true, chargeTracker);
             writeArchiveLocked(meta, slice);
         }
@@ -915,11 +916,9 @@ public final class ChargeArchiveStore {
         return buildMeta(pts, protocol, profile, chargingSession, null);
     }
 
-    static SessionMeta buildMeta(List<Sample> pts, String protocol, String profile,
-                                 boolean chargingSession, ScreenUsageTracker tracker) {
-        // Trim trailing pure-cutoff 0W samples (e.g. after 100% full termination right before Full status)
+    private static int trimChargingCutoffEnd(List<Sample> pts) {
         int endExclusive = pts.size();
-        if (chargingSession && endExclusive > 2) {
+        if (endExclusive > 2) {
             while (endExclusive > 2) {
                 Sample tail = pts.get(endExclusive - 1);
                 boolean isZeroCutoff = tail.soc >= 99
@@ -929,6 +928,13 @@ public final class ChargeArchiveStore {
                 endExclusive--;
             }
         }
+        return endExclusive;
+    }
+
+    static SessionMeta buildMeta(List<Sample> pts, String protocol, String profile,
+                                 boolean chargingSession, ScreenUsageTracker tracker) {
+        // Trim trailing pure-cutoff 0W samples (e.g. after 100% full termination right before Full status)
+        int endExclusive = chargingSession ? trimChargingCutoffEnd(pts) : pts.size();
         long startTs = pts.get(0).ts;
         long endTs = pts.get(endExclusive - 1).ts;
         int startSoc = -1;
@@ -1002,25 +1008,40 @@ public final class ChargeArchiveStore {
             }
             if (prev != null) {
                 long dtMs = s.ts - prev.ts;
-                // Screen-off Doze alarms fire every 3-5 min (up to ~15 min under deep doze),
-                // so discharge idle intervals allow up to 15 min integration while guarding wake spikes.
+                // Screen-off Doze alarms can stretch up to ~45-60 min under deep overnight sleep,
+                // so discharge idle/transition intervals allow up to 60 min with bidirectional
+                // spike protection and SoC-consistent long-Doze capping.
+                boolean bothScreenOn = (prev.screenOn == 1 && s.screenOn == 1);
                 long maxGapMs = chargingSession ? 60_000L
-                        : (prev.screenOn == 1 ? 180_000L : 900_000L);
+                        : (bothScreenOn ? 180_000L : 3_600_000L);
                 if (dtMs > 0 && dtMs <= maxGapMs) {
                     activeDurationMs += dtMs;
-                    boolean wakeSpike = !chargingSession && (
+                    boolean screenTransition = !chargingSession && (
                             (prev.screenOn == 0 && s.screenOn == 1)
-                            || (prev.screenOn != 1 && dtMs > 30_000L
-                                    && !Double.isNaN(prev.power) && !Double.isNaN(s.power)
-                                    && s.power > prev.power * 2.5 && s.power > 1.2));
-                    boolean dropSpike = !chargingSession && !wakeSpike
-                            && prev.screenOn != 1 && dtMs > 30_000L
+                            || (prev.screenOn == 1 && s.screenOn == 0 && dtMs > 30_000L));
+                    boolean spikeRatio = !chargingSession && !bothScreenOn && dtMs > 30_000L
                             && !Double.isNaN(prev.power) && !Double.isNaN(s.power)
-                            && prev.power > s.power * 2.5 && prev.power > 1.2;
+                            && ((s.power > prev.power * 2.5 && s.power > 1.2)
+                                || (prev.power > s.power * 2.5 && prev.power > 1.2));
+                    boolean longDoze = !chargingSession && prev.screenOn != 1 && dtMs > 900_000L;
+                    boolean pickSmaller = screenTransition || spikeRatio || longDoze;
+                    double scaleRatio = 1.0;
                     if (!Double.isNaN(prev.power) && !Double.isNaN(s.power)) {
                         if (!chargingSession || prev.charging || s.charging) {
-                            double midP = wakeSpike ? prev.power
-                                    : (dropSpike ? s.power : (prev.power + s.power) * 0.5);
+                            double rawMidP = pickSmaller
+                                    ? Math.min(prev.power, s.power)
+                                    : (prev.power + s.power) * 0.5;
+                            double midP = rawMidP;
+                            if (longDoze && prev.soc >= 0 && s.soc >= 0 && s.soc <= prev.soc) {
+                                int socDrop = prev.soc - s.soc;
+                                if (socDrop <= 1 && midP > 0.8) {
+                                    double socCapW = ((socDrop + 0.5) * 0.22) / (dtMs / 3_600_000.0);
+                                    if (midP > socCapW) {
+                                        scaleRatio = socCapW / Math.max(1e-6, rawMidP);
+                                        midP = socCapW;
+                                    }
+                                }
+                            }
                             whAdded += midP * (dtMs / 3_600_000.0);
                             wPowerArea += midP * dtMs;
                             wPowerMs += dtMs;
@@ -1030,8 +1051,12 @@ public final class ChargeArchiveStore {
                         }
                     }
                     if (!Double.isNaN(prev.current) && !Double.isNaN(s.current)) {
-                        double midI = wakeSpike ? prev.current
-                                : (dropSpike ? s.current : (prev.current + s.current) * 0.5);
+                        double midI;
+                        if (pickSmaller && !Double.isNaN(prev.power) && !Double.isNaN(s.power)) {
+                            midI = (prev.power <= s.power ? prev.current : s.current) * scaleRatio;
+                        } else {
+                            midI = ((prev.current + s.current) * 0.5) * scaleRatio;
+                        }
                         wCurArea += midI * dtMs;
                         wCurMs += dtMs;
                     }
@@ -1057,9 +1082,22 @@ public final class ChargeArchiveStore {
         double avgCur = wCurMs > 0 ? (wCurArea / wCurMs) : (cntCur > 0 ? sumCur / cntCur : Double.NaN);
         double avgTemp = wTempMs > 0 ? (wTempArea / wTempMs) : (cntTemp > 0 ? sumTemp / cntTemp : Double.NaN);
         double avgEff = cntEff >= 2 ? (sumEff / cntEff) : Double.NaN;
+        List<Sample> effPts = (endExclusive == pts.size()) ? pts : pts.subList(0, endExclusive);
         ScreenUsageTracker.Totals scrTot = tracker != null
-                ? tracker.mergedWithSamples(pts, !chargingSession)
-                : ScreenUsageTracker.aggregateFromSamples(pts, !chargingSession);
+                ? tracker.mergedWithSamples(effPts, !chargingSession)
+                : ScreenUsageTracker.aggregateFromSamples(effPts, !chargingSession);
+        long scrOnMs = scrTot.screenOnMs;
+        long scrOffMs = scrTot.screenOffMs;
+        long deepMs = scrTot.deepSleepMs;
+        long wallMs = Math.max(0L, endTs - startTs);
+        if (chargingSession && wallMs > 0L && scrOnMs + scrOffMs > wallMs) {
+            long excess = (scrOnMs + scrOffMs) - wallMs;
+            long cutOff = Math.min(scrOffMs, excess);
+            scrOffMs -= cutOff;
+            excess -= cutOff;
+            if (excess > 0L) scrOnMs = Math.max(0L, scrOnMs - excess);
+            deepMs = Math.min(deepMs, scrOffMs);
+        }
         return new SessionMeta(
                 endTs > 0 ? endTs : System.currentTimeMillis(),
                 startTs, endTs, startSoc, endSoc,
@@ -1067,7 +1105,7 @@ public final class ChargeArchiveStore {
                 peakTemp, avgTemp, startTemp, minTemp, avgEff, highPowerChargeMs,
                 maxUsbV, peakUsbPower, whAdded, latestCellV,
                 activeDurationMs, endExclusive, protocol, profile, chargingSession,
-                scrTot.screenOnMs, scrTot.screenOffMs, scrTot.deepSleepMs, scrTot.screenOnCount,
+                scrOnMs, scrOffMs, deepMs, scrTot.screenOnCount,
                 scrTot.screenOnWh, scrTot.screenOffWh, scrTot.screenOnSocDrop, scrTot.screenOffSocDrop
         );
     }

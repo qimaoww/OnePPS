@@ -43,6 +43,7 @@ public final class SystemBatteryStats {
 
     public static final class Snapshot {
         public final long fetchedAtMs;
+        public final long startClockTimeMs;
         public final long timeOnBatteryMs;
         public final long timeOnBatteryUptimeMs;
         public final long screenOnMs;
@@ -59,12 +60,13 @@ public final class SystemBatteryStats {
         public final long estRemainingMs;
         public final long estFullScreenOnMs;
 
-        public Snapshot(long fetchedAtMs, long timeOnBatteryMs, long timeOnBatteryUptimeMs,
+        public Snapshot(long fetchedAtMs, long startClockTimeMs, long timeOnBatteryMs, long timeOnBatteryUptimeMs,
                         long screenOnMs, long screenOffMs, long deepSleepMs, long screenOffAwakeMs,
                         long screenDozeMs, int screenOnCount, int screenOnSocPct, int screenOffSocPct,
                         int totalDischargeMah, int screenOnDischargeMah, int screenOffDischargeMah,
                         long estRemainingMs, long estFullScreenOnMs) {
             this.fetchedAtMs = fetchedAtMs;
+            this.startClockTimeMs = startClockTimeMs;
             this.timeOnBatteryMs = timeOnBatteryMs;
             this.timeOnBatteryUptimeMs = timeOnBatteryUptimeMs;
             this.screenOnMs = screenOnMs;
@@ -85,6 +87,58 @@ public final class SystemBatteryStats {
         public boolean isValid() {
             return timeOnBatteryMs > 0L && (screenOnMs > 0L || screenOffMs > 0L);
         }
+
+        public int totalSocPct() {
+            int sum = 0;
+            if (screenOnSocPct > 0) sum += screenOnSocPct;
+            if (screenOffSocPct > 0) sum += screenOffSocPct;
+            return sum;
+        }
+    }
+
+    /**
+     * Checks whether a system batterystats snapshot is physically consistent with the current
+     * unplugged cycle (rejects un-reset cross-charge batterystats where reported discharge %
+     * exceeds what is possible since 100%, or clock start predates a full-charge unplug).
+     */
+    public static boolean isConsistentWithCycle(Snapshot sys, long cycleStartTs, int startSoc, int endSoc) {
+        if (sys == null || !sys.isValid()) return false;
+        int sysDrop = sys.totalSocPct();
+        if (endSoc >= 0 && endSoc <= 100 && sysDrop > 0) {
+            int maxPossibleSinceFull = 100 - endSoc;
+            if (sysDrop > maxPossibleSinceFull + 3) {
+                return false;
+            }
+            if (startSoc >= 90 && startSoc >= endSoc && sysDrop > (startSoc - endSoc) + 4) {
+                return false;
+            }
+        }
+        if (startSoc >= 90 && sys.startClockTimeMs > 1_000_000_000_000L
+                && cycleStartTs > 1_000_000_000_000L
+                && sys.startClockTimeMs < cycleStartTs - 600_000L) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Arbitrates between Android batterystats and OnePPS's unbroken native cycle tracker.
+     * Prefer native tracking whenever it already captured a full-charge cycle (>=90% start,
+     * >=85% wall coverage) or whenever batterystats failed to reset across the last charge.
+     */
+    public static boolean shouldUseForLive(boolean isLive, Snapshot sys,
+                                           long appTrackedMs, long cycleWallMs,
+                                           long cycleStartTs, int startSoc, int endSoc) {
+        if (!isLive || sys == null || !sys.isValid()) return false;
+        if (!isConsistentWithCycle(sys, cycleStartTs, startSoc, endSoc)) return false;
+        boolean nativeCompleteCycle = startSoc >= 90
+                && appTrackedMs >= 300_000L
+                && cycleWallMs > 0L
+                && appTrackedMs >= (long) (cycleWallMs * 0.85);
+        if (nativeCompleteCycle) {
+            return false;
+        }
+        return appTrackedMs < 60_000L || sys.timeOnBatteryMs > (long) (appTrackedMs * 1.15);
     }
 
     private SystemBatteryStats() {}
@@ -159,6 +213,7 @@ public final class SystemBatteryStats {
     public static Snapshot parseOutput(String text, long nowMs) {
         if (text == null || text.isEmpty()) return null;
 
+        long startClockTimeMs = 0L;
         long onBattRt = -1L;
         long onBattUp = -1L;
         long screenOffRt = -1L;
@@ -187,6 +242,8 @@ public final class SystemBatteryStats {
                 if (p.length >= 12) {
                     onBattRt = parseLongOr(p[5], onBattRt);
                     onBattUp = parseLongOr(p[6], onBattUp);
+                    long clk = parseLongOr(p[9], 0L);
+                    if (clk > 1_000_000_000_000L) startClockTimeMs = clk;
                     screenOffRt = parseLongOr(p[10], screenOffRt);
                     screenOffUp = parseLongOr(p[11], screenOffUp);
                     if (p.length >= 16) {
@@ -269,7 +326,7 @@ public final class SystemBatteryStats {
                 ? Math.max(0, totalMah - screenOffMah) : -1;
 
         return new Snapshot(
-                nowMs, onBattRt, Math.max(0L, onBattUp),
+                nowMs, startClockTimeMs, onBattRt, Math.max(0L, onBattUp),
                 screenOnMs, screenOffRt, deepSleepMs, screenOffAwakeMs, screenDozeMs,
                 screenOnCount, screenOnSoc, screenOffSoc,
                 totalMah, screenOnMah, screenOffMah,

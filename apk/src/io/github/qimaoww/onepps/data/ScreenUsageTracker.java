@@ -15,7 +15,8 @@ import java.util.List;
 public final class ScreenUsageTracker {
     private static final long MAX_SINGLE_INTERVAL_MS = 12L * 3_600_000L;
     private static final long MAX_POWER_INTEGRATE_SCREEN_ON_MS = 180_000L;
-    private static final long MAX_POWER_INTEGRATE_SCREEN_OFF_MS = 1_800_000L;
+    private static final long MAX_POWER_INTEGRATE_SCREEN_OFF_MS = 3_600_000L;
+    private static final long LONG_DOZE_CAP_THRESHOLD_MS = 900_000L;
 
     public static final class Totals {
         public final long screenOnMs;
@@ -135,9 +136,12 @@ public final class ScreenUsageTracker {
                 }
             }
 
-            long maxPwrGap = lastScreenOn ? MAX_POWER_INTEGRATE_SCREEN_ON_MS : MAX_POWER_INTEGRATE_SCREEN_OFF_MS;
+            long maxPwrGap = (lastScreenOn && nowScreenOn)
+                    ? MAX_POWER_INTEGRATE_SCREEN_ON_MS : MAX_POWER_INTEGRATE_SCREEN_OFF_MS;
             if (dtMs <= maxPwrGap) {
-                double p = pickIntervalPower(lastScreenOn, nowScreenOn, dtMs, lastPowerW, powerW);
+                int socDrop = (isDischarging && lastSoc >= 0 && soc >= 0 && soc <= lastSoc)
+                        ? (lastSoc - soc) : -1;
+                double p = pickIntervalPower(lastScreenOn, nowScreenOn, dtMs, lastPowerW, powerW, socDrop);
                 if (!Double.isNaN(p) && p >= 0.0 && p <= 200.0) {
                     double wh = p * (dtMs / 3_600_000.0);
                     if (lastScreenOn) screenOnWh += wh;
@@ -176,15 +180,20 @@ public final class ScreenUsageTracker {
 
     public Totals mergedWithSamples(List<ChargeArchiveStore.Sample> pts, boolean isDischarging) {
         Totals sTot = aggregateFromSamples(pts, isDischarging);
-        long onMs = Math.max(screenOnMs, sTot.screenOnMs);
-        long offMs = Math.max(screenOffMs, sTot.screenOffMs);
-        long dsMs = Math.min(deepSleepMs, offMs);
+        long trackerTotMs = screenOnMs + screenOffMs;
+        long sampleTotMs = sTot.screenOnMs + sTot.screenOffMs;
+        // Choose event-accurate broadcast tracker wholesale whenever it covers >= 90% of the
+        // sample timeline (prevents per-field Math.max() from double-counting lock transitions).
+        if (trackerTotMs >= 5_000L && (sampleTotMs <= 0L || trackerTotMs >= (long) (sampleTotMs * 0.90))) {
+            long clampedDeep = Math.min(deepSleepMs, screenOffMs);
+            int cnt = screenOnCount > 0 ? screenOnCount : sTot.screenOnCount;
+            return new Totals(screenOnMs, screenOffMs, clampedDeep, cnt,
+                    screenOnWh, screenOffWh, screenOnSocDrop, screenOffSocDrop);
+        }
+        long dsMs = Math.min(deepSleepMs, sTot.screenOffMs);
         int cnt = Math.max(screenOnCount, sTot.screenOnCount);
-        double onWh = Math.max(screenOnWh, sTot.screenOnWh);
-        double offWh = Math.max(screenOffWh, sTot.screenOffWh);
-        int onSoc = Math.max(screenOnSocDrop, sTot.screenOnSocDrop);
-        int offSoc = Math.max(screenOffSocDrop, sTot.screenOffSocDrop);
-        return new Totals(onMs, offMs, dsMs, cnt, onWh, offWh, onSoc, offSoc);
+        return new Totals(sTot.screenOnMs, sTot.screenOffMs, dsMs, cnt,
+                sTot.screenOnWh, sTot.screenOffWh, sTot.screenOnSocDrop, sTot.screenOffSocDrop);
     }
 
     public static Totals aggregateFromSamples(List<ChargeArchiveStore.Sample> pts, boolean isDischarging) {
@@ -215,10 +224,13 @@ public final class ScreenUsageTracker {
                 if (wasOn) onMs += dt;
                 else offMs += dt;
 
-                long maxGap = wasOn ? MAX_POWER_INTEGRATE_SCREEN_ON_MS : MAX_POWER_INTEGRATE_SCREEN_OFF_MS;
+                boolean nowOn = (s.screenOn == 1);
+                long maxGap = (wasOn && nowOn)
+                        ? MAX_POWER_INTEGRATE_SCREEN_ON_MS : MAX_POWER_INTEGRATE_SCREEN_OFF_MS;
                 if (dt <= maxGap) {
-                    boolean nowOn = (s.screenOn == 1);
-                    double effP = pickIntervalPower(wasOn, nowOn, dt, prev.power, s.power);
+                    int drop = (isDischarging && prev.soc >= 0 && s.soc >= 0 && s.soc <= prev.soc)
+                            ? (prev.soc - s.soc) : -1;
+                    double effP = pickIntervalPower(wasOn, nowOn, dt, prev.power, s.power, drop);
                     if (!Double.isNaN(effP) && effP >= 0.0 && effP <= 200.0) {
                         double wh = effP * (dt / 3_600_000.0);
                         if (wasOn) onWh += wh;
@@ -275,25 +287,42 @@ public final class ScreenUsageTracker {
     }
 
     /**
-     * Guard against billing instantaneous wakeup power spikes (e.g. 0.1W -> 10.2W on unlock)
-     * backward across the preceding multi-minute screen-off sleep interval.
+     * Bidirectional spike guard for screen-off and transition intervals:
+     * prevents both wakeup spikes (0.1W -> 10W) and post-lock residual spikes (7.5W -> 1.5W)
+     * from inflating multi-minute sleep intervals, and caps dual-wakeup deep-Doze gaps (>15m)
+     * against physically possible SoC energy loss.
      */
     static double pickIntervalPower(boolean wasScreenOn, boolean nowScreenOn, long dtMs,
                                     double prevPower, double curPower) {
+        return pickIntervalPower(wasScreenOn, nowScreenOn, dtMs, prevPower, curPower, -1);
+    }
+
+    static double pickIntervalPower(boolean wasScreenOn, boolean nowScreenOn, long dtMs,
+                                    double prevPower, double curPower, int socDrop) {
+        double p;
         if (!Double.isNaN(prevPower) && !Double.isNaN(curPower)) {
-            if (!wasScreenOn) {
-                boolean wakeupTransition = nowScreenOn;
-                boolean sleepSpike = dtMs > 30_000L && curPower > prevPower * 2.5 && curPower > 1.2;
-                if (wakeupTransition || sleepSpike) {
-                    return prevPower;
+            if (!wasScreenOn || (!nowScreenOn && dtMs > 30_000L)) {
+                boolean transition = (wasScreenOn != nowScreenOn);
+                boolean spikeRatio = dtMs > 30_000L && (
+                        (curPower > prevPower * 2.5 && curPower > 1.2)
+                        || (prevPower > curPower * 2.5 && prevPower > 1.2));
+                if (transition || spikeRatio || dtMs > LONG_DOZE_CAP_THRESHOLD_MS) {
+                    p = Math.min(prevPower, curPower);
+                } else {
+                    p = (prevPower + curPower) * 0.5;
                 }
-                if (dtMs > 30_000L && prevPower > curPower * 2.5 && prevPower > 1.2) {
-                    return curPower;
-                }
+            } else {
+                p = (prevPower + curPower) * 0.5;
             }
-            return (prevPower + curPower) * 0.5;
+        } else {
+            p = !Double.isNaN(prevPower) ? prevPower : curPower;
         }
-        return !Double.isNaN(prevPower) ? prevPower : curPower;
+        if (!Double.isNaN(p) && !wasScreenOn && dtMs > LONG_DOZE_CAP_THRESHOLD_MS
+                && socDrop >= 0 && socDrop <= 1 && p > 0.8) {
+            double socCapW = ((socDrop + 0.5) * 0.22) / (dtMs / 3_600_000.0);
+            if (p > socCapW) p = socCapW;
+        }
+        return p;
     }
 
     private static double safeNum(double v) {

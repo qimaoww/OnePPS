@@ -267,11 +267,8 @@ final class BatteryUsageCard {
         int amberText = pal.dark ? Color.parseColor("#FBBF24") : Color.parseColor("#B45309");
 
         long appTrackedMs = m != null ? (m.screenOnMs + m.screenOffMs) : 0L;
-        long sysTotalMs = (sys != null && sys.isValid()) ? sys.timeOnBatteryMs : 0L;
-        // Prefer OnePPS's unbroken native cycle tracker whenever it covers equal or more time
-        // than Android batterystats (which auto-rotates at 24h on long-endurance devices).
-        boolean useSys = isLive && sysTotalMs > 0L
-                && (appTrackedMs < 60_000L || sysTotalMs > appTrackedMs * 1.15);
+        boolean useSys = BatteryFormatters.shouldUseSystemStats(m, sys, isLive);
+        boolean sysConsistent = BatteryFormatters.isSystemStatsConsistent(m, sys);
         long cycleWallMs = m != null ? m.effectiveDurationMs() : 0L;
         if (useSys) {
             setBadge("自上次充满", pal.tint, pal.accent);
@@ -402,7 +399,7 @@ final class BatteryUsageCard {
         if (estFullSotMs <= 0L && !Double.isNaN(onRate) && onRate >= 2.0 && onRate <= 80.0) {
             estFullSotMs = Math.round((100.0 / onRate) * 3_600_000.0);
         }
-        if (isLive && estFullSotMs <= 0L && sys != null && sys.estFullScreenOnMs > 0L) {
+        if (isLive && estFullSotMs <= 0L && sysConsistent && sys.estFullScreenOnMs > 0L) {
             estFullSotMs = sys.estFullScreenOnMs;
         }
         if (isLive && estRemMs <= 0L && m != null && totalMs >= 600_000L) {
@@ -415,7 +412,7 @@ final class BatteryUsageCard {
                 }
             }
         }
-        if (isLive && estRemMs <= 0L && sys != null && sys.estRemainingMs > 0L) {
+        if (isLive && estRemMs <= 0L && sysConsistent && sys.estRemainingMs > 0L) {
             estRemMs = sys.estRemainingMs;
         }
 
@@ -479,8 +476,9 @@ final class BatteryUsageCard {
         }
 
         long durMs = m != null ? m.effectiveDurationMs() : 0L;
+        long speedDurMs = BatteryFormatters.computeChargeSpeedDurationMs(m, pts);
         int socGain = (m != null && m.startSoc >= 0 && m.endSoc >= m.startSoc) ? (m.endSoc - m.startSoc) : -1;
-        double pctPerHr = (durMs >= 45_000L && socGain >= 1) ? (socGain / (durMs / 3_600_000.0)) : Double.NaN;
+        double pctPerHr = (speedDurMs >= 45_000L && socGain >= 1) ? (socGain / (speedDurMs / 3_600_000.0)) : Double.NaN;
         long etaMs = (isLive && !fullPluggedStandby) ? estimateTimeToFullMs(m, pts, lastStatus, pctPerHr) : -1L;
 
         kpiLabels[0].setText("充电时长");

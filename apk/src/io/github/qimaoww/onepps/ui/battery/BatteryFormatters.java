@@ -10,6 +10,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
+import io.github.qimaoww.onepps.core.SystemBatteryStats;
 import io.github.qimaoww.onepps.data.ChargeArchiveStore;
 
 /**
@@ -120,6 +121,48 @@ public final class BatteryFormatters {
         String a = hm.format(new Date(startTs));
         String b = hm.format(new Date(endTs));
         return a.equals(b) ? a : (a + "~" + b);
+    }
+
+    public static boolean shouldUseSystemStats(ChargeArchiveStore.SessionMeta m,
+                                               SystemBatteryStats.Snapshot sys,
+                                               boolean isLive) {
+        if (m == null) return isLive && sys != null && sys.isValid();
+        long appTrackedMs = m.screenOnMs + m.screenOffMs;
+        return SystemBatteryStats.shouldUseForLive(
+                isLive, sys, appTrackedMs, m.effectiveDurationMs(),
+                m.startTs, m.startSoc, m.endSoc);
+    }
+
+    public static boolean isSystemStatsConsistent(ChargeArchiveStore.SessionMeta m,
+                                                  SystemBatteryStats.Snapshot sys) {
+        if (sys == null || !sys.isValid()) return false;
+        if (m == null) return true;
+        return SystemBatteryStats.isConsistentWithCycle(sys, m.startTs, m.startSoc, m.endSoc);
+    }
+
+    /**
+     * For charging sessions that lingered at 99-100% trickle saturation (>=60s), returns the
+     * duration up to the first sample reaching endSoc so %/h and per-10% speed are not diluted.
+     */
+    public static long computeChargeSpeedDurationMs(ChargeArchiveStore.SessionMeta m,
+                                                    List<ChargeArchiveStore.Sample> pts) {
+        if (m == null) return 0L;
+        long fullDurMs = m.effectiveDurationMs();
+        if (pts == null || pts.size() < 2 || m.endSoc < 99 || m.startSoc < 0 || (m.endSoc - m.startSoc) < 5) {
+            return fullDurMs;
+        }
+        long startTs = pts.get(0).ts;
+        for (int i = 0; i < pts.size(); i++) {
+            ChargeArchiveStore.Sample s = pts.get(i);
+            if (s.soc >= m.endSoc) {
+                long reachDur = s.ts - startTs;
+                if (reachDur >= 45_000L && fullDurMs - reachDur >= 60_000L) {
+                    return reachDur;
+                }
+                break;
+            }
+        }
+        return fullDurMs;
     }
 
     public static long computeActiveElapsedMs(List<ChargeArchiveStore.Sample> pts, int upToIndex) {
